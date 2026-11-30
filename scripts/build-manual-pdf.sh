@@ -17,7 +17,7 @@ P
 cp "$docs/manual.css" "$tmp/"
 (cd "$tmp" && pandoc m.md -f gfm -t html5 -s --toc --toc-depth=2 \
   --metadata title="pic-sim Manual" \
-  --metadata subtitle="pic-sim and basil-sim ${version} · PIC18 and PIC16 simulator" \
+  --metadata subtitle="pic-sim and basil-sim ${version} · PIC18, PIC16 and dsPIC33 simulator" \
   --metadata date="$(date +%F)" -c manual.css -o m.html)
 weasyprint "$tmp/m.html" "$docs/PicSim_Manual.pdf"
 echo "wrote docs/PicSim_Manual.pdf"

@@ -1,6 +1,6 @@
 # pic-sim Manual
 
-Revision for **pic-sim 0.2.17** and **basil-sim 0.2.17** (one workspace version). Simulated families: **PIC18** (PIC18F27Q10, the PIC18F04/05/06/14/15/16Q41 and the PIC18(L)F23/24/25/26/43/44/45/46K22) and **PIC16 enhanced mid-range** (PIC16F131xx, 132xx, 152xx, 171xx, 180x6 and 183xx).
+Revision for **pic-sim 0.2.18** and **basil-sim 0.2.18** (one workspace version). Simulated families: **PIC18** (PIC18F27Q10, the PIC18F04/05/06/14/15/16Q41 and the PIC18(L)F23/24/25/26/43/44/45/46K22), **PIC16 enhanced mid-range** (PIC16F131xx, 132xx, 152xx, 171xx, 180x6 and 183xx) and **dsPIC33** (dsPIC33CK64MC105).
 
 This manual describes what the simulator does today. It is organised in the order you meet the tools: what the simulator is, how to build and start it, how to prepare a program for it, the graphical front end `pic-sim`, the command-line front end `basil-sim`, the stimulus file that describes the outside world, the simulated board (LEDs and OLED), and finally what is and is not modelled. Anything not listed here is not supported.
 
@@ -180,6 +180,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F171xx | 16F17126, 16F17146 | PIC16 enhanced | |
 | PIC16F180x6 | 16F18056, 16F18076 | PIC16 enhanced | |
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |
+| dsPIC33CK | 33CK64MC105 | dsPIC33 (16-bit, DSP engine) | The core with its DSP engine, interrupt controller, oscillator/PLL, UART1-3, ADC, Timer1, NVM and watchdog; one instruction cycle is two Fosc clocks. Open problems are listed in `docs/APP-PROBLEMS.md` |
 
 The window's device box lists only the parts whose file name starts `18F` or `16F`, so the `16LF…` and `18LF…` parts can be used with `basil-sim --device 16LF18346` but are not offered by `pic-sim`'s box.
 
