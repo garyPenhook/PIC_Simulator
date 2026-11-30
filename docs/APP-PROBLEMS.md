@@ -24,6 +24,7 @@ uses) or a contradiction inside the code. Items that need a data sheet to settle
 | `cargo test --workspace --release` | passes: 81 test binaries, 0 failed |
 | `cargo clippy --workspace --all-targets` | **fails**: 1 error (`erasing_op`, see Q1), 72 warnings in the library |
 | after the fixes (2026-11-30) | tests: 81 binaries, 740 passed, 0 failed; clippy: no errors, 57 warnings in the library, none in the dsPIC files |
+| after W1-W9 (2026-11-30) | tests: 81 binaries, 746 passed, 0 failed; clippy: no errors, none in the dsPIC files; `dspic_exec_check.py` 31/31; `dspic_diff.py --tests 400 --seed 7`: the same 25 differences |
 
 ## Summary
 
@@ -110,6 +111,27 @@ A review of the H fixes and the MDB runs made while fixing turned up these; the 
 | F9 | L | R | `dspic_exc.rs` (`sleep_dead`) | A Sleep counts as dead only when no interrupt at all is enabled, or no peripheral has anything to come; the two are not paired per source. With Timer1 running and T1IE clear but another IEC bit set, nothing can wake the part, yet the run goes on to its cycle limit instead of stopping with `Sleep`. Since the P5 fix that costs little (the run jumps from event to event). Pairing each source with its own enable would need the pin events too, which raise no interrupt in the model yet. Open. |
 
 The review also said the watchdog uses the Sleep postscaler in Idle; that is right (DS70005250: SLPDIV is the Sleep and Idle postscaler), so nothing was changed.
+
+## Found while writing the manual's dsPIC33 chapter (2026-11-30)
+
+Checked against DS70005399D, DS70000602C (Reset FRM) and DS70000157G (LNK) through the PDF reader, and by running basil and
+XC-DSC programs.
+
+| ID | Pri | How | Where | Finding |
+|---|---|---|---|---|
+| W1 | M | T | `tools/picsim-gui/src/main.rs` (`list_devices`), `debuginfo.rs` (`device_of`), `tools/picsim/src/main.rs` | The window's device box left the dsPIC out, no tool took the part from a dsPIC ELF, and `basil-sim` without `--device` ran a dsPIC program on the PIC18F27Q10 (undefined opcodes, a run to `--max-cycles`). **Fixed:** the box lists `DSPIC*` files; `hex::dspic_part` reads the part from the `__33CK64MC105` symbol the XC-DSC linker defines (basil's dsPIC ELF has it too) in an ELF of machine `EM_DSPIC30F`; `basil-sim` takes the part from the ELF (or a COFF build's log) when `--device` is not given, as the window and the debug adapter do (an ELF part with no device file gives a note and the default part, as before); a PIC ELF on the dsPIC, or the reverse, gives the "ELF was built for" note. |
+| W2 | M | T | `tools/picsim/src/main.rs` | `--fosc` was refused above 64 MHz for every part, the dsPIC's 200 MHz included. **Fixed:** any positive value up to the part's own maximum. |
+| W3 | M | T | `lines.rs`, `debuginfo.rs` | The debug information of an XC-DSC ELF could not be read (`unexpected end of input`), so a C program had no names, and the debug adapter refused to launch it. XC-DSC stores every byte of its DWARF sections followed by a zero byte. **Fixed:** `lines::debug_section` drops the padding on a dsPIC ELF; the XC-DSC units are read (lines, routines, globals, structures, `DW_OP_breg14` parameters and locals); `MachineDs::frames` follows the W14 chain that `LNK` builds (DS70000157G p.281), not below an interrupt handler (a routine with `RETFIE`) or a routine without debug information; XC16 producers are taken too; `peek` reads the PSV window (8000h up, where XC-DSC keeps `const` data) through DSRPAG; a file name relative to `DW_AT_comp_dir` is made absolute so a debugger client's breakpoints match. Test `an_xc_dsc_program_gives_lines_routines_and_the_locals_of_each_call` (fixture `tests/data/xcdsc_frames.c`); the debug adapter was checked by hand (line breakpoint, call stack, each recursion's locals, data breakpoint). |
+| W4 | M | R | `dspic_exec.rs` (`step`) | An illegal opcode took the address error trap. DS70005399D section 6.0 and DS70000602C 3.8.1 make it a device Reset with `IOPUWR` (RCON bit 14). **Fixed**, with a note. Test `an_illegal_opcode_resets_the_part`. |
+| W5 | M | R | `dspic_periph.rs` (`timer1`), `dspic_uart.rs` | Sleep was treated like Idle: Timer1 and the UARTs kept running and could wake the part. In Sleep the system clock is off (DS70005399D 27.2.1). **Fixed:** Timer1 holds in Sleep (except as an asynchronous FRC counter, which section 19.0 says runs in Sleep) and, with `SIDL`, in Idle; a UART's baud clock stops in Sleep unless `SLPEN` and in Idle with `USIDL` (Registers 15-1, 15-2): a character being sent waits, one arriving is lost; such a module no longer counts as something that can end a Sleep. Tests `timer1_stops_in_sleep_and_with_sidl_in_idle`, `a_uart_waits_in_sleep_unless_slpen`; the two Timer1 sleep tests now use Idle. |
+| W6 | L | R | `dspic_exc.rs` (`on_pwrsav`) | Entering Sleep or Idle did not clear the watchdog (DS70005399D 27.2.1, 27.2.2). **Fixed.** |
+| W7 | L | R | `dspic_periph.rs` (`port_read`) | `ANSELx` had no effect: an analog input read the driven level; DS70005399D 8.2 says it reads 0. A write could also set ANSEL bits of pins without an analog function. **Fixed.** Test `an_analog_input_reads_0`. |
+| W8 | L | R | `dspic_clock.rs` (`osccon_write`) | `FCKSM` = 1x (the erased value) disables clock switching (Register 28-5), but a switch went ahead. **Fixed:** `OSWEN` stays clear, with a note. Test `fcksm_disables_clock_switching`. |
+| W9 | L | R | `dspic_clock.rs` (`fosc_mhz`) | A primary oscillator (EC/XT/HS) was taken as 8 MHz without a word. **Fixed:** a note while no clock override is given (`Dspic::set_fosc_override` now keeps it up to date). |
+| W10 | L | R | `dspic_exec.rs` | The Uninitialized W Register Reset (DS70000602C 3.8.2: W0-W14 are cleared at a Reset and count as uninitialized until written; using one as an address pointer resets the part) is not modelled. The W registers are written in about 30 places, not all through `set_w`, so tracking it safely needs those writes gathered first. Open. |
+| W11 | L | R | `dspic_uart.rs`, `dspic_adc.rs` | Not modelled in the power-saving modes: a UART's `WAKE` (an interrupt on a falling RX edge), the ADC (it carries on in Sleep), and a clock switch in Sleep. Open. |
+| W12 | L | T | `pic18.rs` (`sleep_step`) | Not dsPIC: a PIC18 asleep jumps to the watchdog's time-out in one step, past the end of the run, so `basil-sim --max-cycles 1000` can report millions of cycles (seen with a dsPIC hex run on the PIC18F27Q10). The dsPIC bounds the jump by the run (`sleep_horizon`). Open. |
+| W13 | L | R | `dspic_exec.rs` (`PWRSAV`) | The cycle of the `PWRSAV` instruction itself is counted as asleep (the peripherals are brought up to date after it), so Timer1 in Sleep or a UART stopped by it loses one cycle against the part. Open (review nit). |
 
 ## To check (needs the data sheet / FRM; not stated as errors)
 

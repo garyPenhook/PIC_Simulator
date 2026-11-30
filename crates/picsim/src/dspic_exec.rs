@@ -32,9 +32,12 @@ impl Dspic {
         let w0 = self.fetch(pc);
         let w1 = self.fetch(pc + 2);
         let Some(d) = decode(w0, w1) else {
-            self.illegal();
+            // an illegal opcode resets the device with IOPUWR (RCON bit 14) set (DS70005399D section 6.0, Register 6-1;
+            // DS70000602C section 3.8.1)
             self.cycles += 1;
             self.advance_periph();
+            self.notes.insert(format!("illegal opcode {w0:06X} at {pc:06X}: device Reset (IOPUWR)"));
+            self.reset_with(0x4000);
             return;
         };
         let was_repeat = self.ra;
@@ -97,12 +100,6 @@ impl Dspic {
             self.dcount = c;
         }
         self.dl_level = self.dl_level.saturating_sub(1);
-    }
-
-    pub(crate) fn illegal(&mut self) {
-        // an unimplemented opcode is an address error trap on the dsPIC33 (the "illegal opcode trap")
-        self.mem[INTCON1] |= 0x08;
-        self.trap_pending = Some(Trap::Address);
     }
 
     fn math_error(&mut self, bit: u16) {

@@ -147,6 +147,19 @@ impl Dspic {
         // RCON: WDTO, SLEEP, IDLE
         self.mem[RCON] &= !0x1C;
         self.mem[RCON] |= if k == 0 { 0x08 } else { 0x04 };
+        // the watchdog is cleared on entry to Sleep and to Idle (DS70005399D sections 27.2.1, 27.2.2)
+        self.p.wdt_count = 0;
+    }
+
+    /// True when a peripheral's clock is stopped by the power-saving mode: in Sleep the system clock is off, so every
+    /// module clocked from it stops unless it has its own way to run (`runs_in_sleep`, a UART's SLPEN); in Idle a module
+    /// stops when its Stop-in-Idle bit (`sidl`) is set (DS70005399D sections 27.2.1, 27.2.2).
+    pub(crate) fn clock_off(&self, sidl: bool, runs_in_sleep: bool) -> bool {
+        match self.sleeping {
+            Some(0) => !runs_in_sleep,
+            Some(_) => sidl,
+            None => false,
+        }
     }
 
     pub(crate) fn check_wake(&mut self) {
@@ -185,13 +198,13 @@ impl Dspic {
         t
     }
 
-    /// True when no peripheral has anything under way or still to come (Timer1 off, no pin change or UART character
-    /// due, no conversion, no clock switch): asleep, only the watchdog can then change anything.
+    /// True when no peripheral has anything under way or still to come that runs while the CPU sleeps (Timer1 stopped or
+    /// off, no pin change or UART character due, no conversion, no clock switch): only the watchdog can then change anything.
     fn periph_quiet(&self) -> bool {
-        !self.p.t1_on
+        self.uart_next() == u64::MAX
+            && self.timer1_next().is_none()
             && self.p.pin_events.is_empty()
             && self.p.adc.conv.is_none()
             && self.clock.switch_at.is_none()
-            && self.p.uart.iter().all(|u| u.tx_fifo.is_empty() && u.shifting.is_none() && u.receiving.is_none() && u.queue.is_empty())
     }
 }

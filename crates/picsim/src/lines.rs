@@ -23,9 +23,10 @@ impl LineMap {
     /// Parses the line programs of an ELF image. Errors are returned as text for the status line.
     pub fn from_elf(bytes: &[u8]) -> Result<Self, String> {
         let obj = object::File::parse(bytes).map_err(|e| e.to_string())?;
-        let sec = obj.section_by_name(".debug_line").ok_or("no .debug_line (build with basil -g or xc8-cc -g)")?;
-        let data = sec.data().map_err(|e| e.to_string())?;
+        let data = debug_section(bytes, &obj, ".debug_line").ok_or("no .debug_line (build with basil -g or xc8-cc -g)")?;
+        let data = &data[..];
         let dl = gimli::DebugLine::new(data, LittleEndian);
+        let dirs = comp_dirs(bytes, &obj);
         let mut map = LineMap::default();
         let mut off = 0usize;
         while off + 4 <= data.len() {
@@ -38,6 +39,16 @@ impl LineMap {
             while let Some((hdr, row)) = rows.next_row().map_err(|e| e.to_string())? {
                 if local.is_empty() {
                     local = file_list(hdr);
+                    // a name relative to the compilation directory (XC-DSC writes `prog.c`): made absolute with it, so
+                    // it is the same path a debugger client or the window gives for the file
+                    if let Some(d) = dirs.get(&off) {
+                        // (only where the file is there: an ELF built elsewhere keeps its relative names)
+                        for f in local.iter_mut().filter(|f| !f.as_os_str().is_empty() && f.is_relative()) {
+                            if d.join(&*f).is_file() {
+                                *f = d.join(&*f);
+                            }
+                        }
+                    }
                 }
                 let line = row.line().map_or(0, |l| l.get() as u32);
                 let addr = row.address() as u32;
@@ -113,6 +124,52 @@ impl LineMap {
 /// compilers generate (`.s`, `.S`, `.asm`) and the include files are not.
 fn is_source(file: &std::path::Path) -> bool {
     file.extension().is_some_and(|e| ["bas", "c", "h"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The compilation directory (`DW_AT_comp_dir`) of each unit, by the offset of its line program (`DW_AT_stmt_list`).
+fn comp_dirs(bytes: &[u8], obj: &object::File<'_>) -> std::collections::HashMap<usize, PathBuf> {
+    let mut out = std::collections::HashMap::new();
+    // `.debug_line` too: making a unit reads its line program header
+    let names = [".debug_info", ".debug_abbrev", ".debug_str", ".debug_line"];
+    let secs: Vec<std::borrow::Cow<'_, [u8]>> = names.iter().map(|n| debug_section(bytes, obj, n).unwrap_or_default()).collect();
+    let load = |id: gimli::SectionId| -> Result<EndianSlice<'_, LittleEndian>, gimli::Error> {
+        let i = names.iter().position(|n| *n == id.name());
+        Ok(EndianSlice::new(i.map_or(&[][..], |i| &secs[i][..]), LittleEndian))
+    };
+    let Ok(dwarf) = gimli::Dwarf::load(load) else { return out };
+    let mut units = dwarf.units();
+    while let Ok(Some(h)) = units.next() {
+        let Ok(unit) = dwarf.unit(h) else { continue };
+        let mut entries = unit.entries();
+        let Ok(Some(root)) = entries.next_dfs() else { continue };
+        let dir = root.attr_value(gimli::DW_AT_comp_dir).and_then(|v| dwarf.attr_string(&unit, v).ok());
+        if let (Some(AttributeValue::DebugLineRef(o)), Some(d)) = (root.attr_value(gimli::DW_AT_stmt_list), dir) {
+            let d = PathBuf::from(d.to_string_lossy().into_owned());
+            if d.is_absolute() {
+                out.insert(o.0, d);
+            }
+        }
+    }
+    out
+}
+
+/// The machine number of a dsPIC30F/33 or PIC24 ELF (`EM_DSPIC30F`), as the XC-DSC linker writes it.
+pub(crate) const EM_DSPIC: u16 = 118;
+
+/// The machine number of an ELF image (`e_machine`), 0 when the image is too short.
+pub(crate) fn elf_machine(bytes: &[u8]) -> u16 {
+    bytes.get(18..20).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// The contents of debug section `name`. XC-DSC stores every byte of its DWARF sections followed by a zero byte (the
+/// sections are laid out in 16-bit units); its own `readelf` drops the padding, and so does this: on a dsPIC ELF whose
+/// section has a zero in every odd byte, only the even bytes are kept.
+pub(crate) fn debug_section<'a>(bytes: &[u8], obj: &object::File<'a>, name: &str) -> Option<std::borrow::Cow<'a, [u8]>> {
+    let data = obj.section_by_name(name)?.data().ok()?;
+    if elf_machine(bytes) == EM_DSPIC && data.len() % 2 == 0 && data.iter().skip(1).step_by(2).all(|b| *b == 0) {
+        return Some(std::borrow::Cow::Owned(data.iter().step_by(2).copied().collect()));
+    }
+    Some(std::borrow::Cow::Borrowed(data))
 }
 
 /// The size of an address in the line program at `off`. A version 2-4 header does not say, so it is read from the first

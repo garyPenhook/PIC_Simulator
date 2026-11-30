@@ -572,9 +572,9 @@ impl Stimulus {
         if self.fosc_given {
             // zero restores the firmware's clock, as on the other parts
             if self.board.fosc_mhz > 0.0 {
-                cpu.p.set_fosc_override(self.board.fosc_mhz);
+                cpu.set_fosc_override(self.board.fosc_mhz);
             } else {
-                cpu.p.clear_fosc_override();
+                cpu.clear_fosc_override();
             }
         }
         Ok(())

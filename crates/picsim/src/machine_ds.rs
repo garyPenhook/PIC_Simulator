@@ -68,7 +68,7 @@ impl MachineDs {
             crate::stimulus::Stimulus::parse_for(t, &self.dev)?.apply_dspic(&self.dev, &mut c)?;
         }
         if let Some(f) = self.cpu.p.fosc_override {
-            c.p.set_fosc_override(f);
+            c.set_fosc_override(f);
         }
         self.cpu = c;
         self.cpu.notes.extend(self.load_notes.iter().cloned());
@@ -116,6 +116,7 @@ impl MachineDs {
     pub fn load_elf(&mut self, path: &std::path::Path) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.load_debug(DebugInfo::from_elf(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
+        self.note_load(crate::hex::elf_part_note(&self.dev, &bytes));
         Ok(())
     }
 
@@ -139,11 +140,53 @@ impl MachineDs {
         self.cpu.return_addresses().into_iter().map(|ra| self.cpu.call_before(ra)).collect()
     }
 
-    /// The live calls with their frame bases (none are known for a dsPIC), innermost first.
+    /// The live calls with their frame bases, innermost first. XC-DSC places a routine's parameters and locals at offsets
+    /// from W14, which the routine's `LNK` sets: `LNK` pushes the caller's W14 and points W14 at the new frame, so the
+    /// caller's frame pointer is the word just below the frame (DS70000157G, LNK). A routine has its frame once its
+    /// first instruction, the `LNK`, has run and until its `ULNK` has (at the `RETURN` after it); a routine without
+    /// `LNK` leaves W14 to its caller.
     pub fn frames(&self) -> Vec<crate::debuginfo::Frame> {
-        let sites = self.call_sites();
-        let entries: Vec<Option<u32>> = vec![None; sites.len() + 1];
-        self.debug.frames(self.cpu.pc, &sites, &entries, &self.cpu.prog_b)
+        let pcs: Vec<u32> = std::iter::once(self.cpu.pc).chain(self.call_sites()).collect();
+        let word = |a: u16| u16::from(self.cpu.peek(u32::from(a))) | u16::from(self.cpu.peek(u32::from(a) + 1)) << 8;
+        let inst = |a: u32| crate::dspic_isa::decode(self.cpu.fetch(a), self.cpu.fetch(a + 2)).map(|d| d.inst);
+        let mut w14 = Some(self.cpu.w[14]);
+        let mut out = Vec::with_capacity(pcs.len());
+        for (k, &at) in pcs.iter().enumerate() {
+            use crate::dspic_isa::Inst;
+            let func = self.debug.func_at(at);
+            let low = func.map(|i| self.debug.funcs[i].low);
+            let links = low.is_some_and(|l| matches!(inst(l), Some(Inst::Lnk { .. })));
+            // the innermost routine: not before its LNK, nor between its ULNK and the RETURN; a caller is inside its call
+            let unlinked = at >= 2 && matches!(inst(at), Some(Inst::Return | Inst::Retfie)) && matches!(inst(at - 2), Some(Inst::Ulnk));
+            let linked = links && (k > 0 || (Some(at) != low && !unlinked));
+            let base = if linked { w14 } else { None };
+            out.push(crate::debuginfo::Frame { func, base: base.map(u32::from) });
+            if linked {
+                w14 = w14.and_then(|b| b.checked_sub(2)).map(word);
+            }
+            // the frames further out are not known below a routine without debug information (it may have done its own
+            // LNK) and below an interrupt handler (the routine it interrupted is no call, so not in `pcs`, and the W14
+            // the handler saved is that routine's, not the next listed frame's)
+            if func.is_none_or(|i| self.is_handler(i)) {
+                w14 = None;
+            }
+        }
+        out
+    }
+
+    /// True when routine `i` is an interrupt or trap handler: it returns with `RETFIE` (whichever vector table, the IVT
+    /// or the alternate one, points at it).
+    fn is_handler(&self, i: usize) -> bool {
+        let f = &self.debug.funcs[i];
+        let mut a = f.low;
+        while a < f.high {
+            match crate::dspic_isa::decode(self.cpu.fetch(a), self.cpu.fetch(a + 2)) {
+                Some(d) if matches!(d.inst, crate::dspic_isa::Inst::Retfie) => return true,
+                Some(d) => a += 2 * u32::from(d.words),
+                None => a += 2,
+            }
+        }
+        false
     }
 
     /// Starts a source-line step (see `line_step`).

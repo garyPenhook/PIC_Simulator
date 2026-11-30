@@ -21,9 +21,10 @@ Related documents: `docs/FACTS-SIM.md` (every timing rule with its data sheet pa
 7. The stimulus file
 8. The simulated board: LEDs and OLED
 9. What is simulated
-10. Troubleshooting
-11. Appendix A: quick reference
-12. Appendix B: example session
+10. The dsPIC33
+11. Troubleshooting
+12. Appendix A: quick reference
+13. Appendix B: example session
 
 ---
 
@@ -42,7 +43,7 @@ Both load the `.hex` file that the **basil** compiler writes, and both read the 
 
 ## What "cycle exact" means
 
-The simulator executes the instructions of the part exactly as the hex file encodes them and counts **instruction cycles** (one cycle is four oscillator clocks, `Fosc / 4`). The peripherals are modelled to the cycle as well: a timer prescaler, the delay before an interrupt is taken, the time a UART needs per character or an ADC conversion needs per sample. The cycle counter in the window and in `basil-sim`'s `stop:` line reports the model's predicted cycles; dividing by `Fosc / 4` gives simulated time. `FACTS-SIM.md` identifies timing assumptions, approximations and known MDB differences; peripheral timing has not all been measured on silicon.
+The simulator executes the instructions of the part exactly as the hex file encodes them and counts **instruction cycles** (one cycle is four oscillator clocks, `Fosc / 4`; two on the dsPIC33, section 10). The peripherals are modelled to the cycle as well: a timer prescaler, the delay before an interrupt is taken, the time a UART needs per character or an ADC conversion needs per sample. The cycle counter in the window and in `basil-sim`'s `stop:` line reports the model's predicted cycles; dividing by `Fosc / 4` gives simulated time. `FACTS-SIM.md` identifies timing assumptions, approximations and known MDB differences; peripheral timing has not all been measured on silicon.
 
 Because time is simulated, it is independent of how fast the host runs the simulation. A program that waits a simulated second can finish in milliseconds of host time (speed *Max*), or be slowed to real time or a fraction of it (section 5, *Run speed*).
 
@@ -138,14 +139,14 @@ xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -g -O0 prog.c -o prog.elf
 xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -g -O0 main.c util.c -o prog.elf    # a program of several files
 ```
 
-XC8 writes `prog.hex` beside `prog.elf`. Load either one, with `pic-sim` or `basil-sim`, as for a BASIC program (the part is read from the ELF in the window; give `--device` to `basil-sim`). What you get:
+XC8 writes `prog.hex` beside `prog.elf`. Load either one, with `pic-sim` or `basil-sim`, as for a BASIC program (the part is read from the ELF). What you get:
 
 | Feature | With `-g -O0` | Notes |
 |---|---|---|
 | Source pane, breakpoints on a C line, Line / Line over / Out, call stack with lines | Yes | `.c` files (and `.h` files that hold code) are source. The assembly XC8 generates (`prog.s`, `startup.s`) is not shown |
 | Routines by name | Yes | `--until`, `--bp`, the call stack. Library routines from XC8's own sources appear too |
 | Variables tab, Watch by name | Globals, locals and parameters of integer (up to 64 bits, signed or not), `float`/`double` (XC8 4.00 makes both 32-bit), `_Bool`, `char`, `unsigned char`, array, structure, union, enumeration, bit-field and pointer types, including `volatile`, `const` and `typedef` names (`uint8_t`). A structure shows as `{x = 7 (0x07), y = -300 (0xFED4)}`, an enumeration as `GREEN (5)`, a pointer as its address and, when it points into data memory, the value there (`0x15 -> 42 (0x2A)`; `NULL` for zero). Watch also takes a member or element: `pt.x`, `sh.tag[1]`, `pts[1].y` (add `:bytes` for more than one byte) | At `-O0` XC8 gives each variable a fixed address, which is what the simulator reads. A pointer to its own structure type (`struct node *next`) shows what it points at one level down (`next = 0x15 -> {v = 2, next = NULL}`), so a ring of nodes ends. A pointer into program memory (a `const char *` to a string literal, a pointer to a `const` table) shows the byte it points at too, on a PIC18 and a PIC16 alike. A `const` variable that XC8 keeps in program memory (a lookup table, a table of strings) is read from there and shows its values; Watch takes it too (`tab`, `tab[1]`, add `:bytes` for more) and reads program memory, marking the address `prog`. A function pointer shows its address and the routine it enters (`0x00109A -> a`) |
-| Programs of several `.c` files | Yes | Each file's routines, globals and lines come from that file. A `static` variable that two files both define (`static int count;` in each) appears twice in the Variables tab, each named with its file (`count (util.c)`). Two `static` routines of one name are told apart the same way in the call stack. Watch reads the copy belonging to the file of the routine the PC is in, and names that file. Write `name@file.c` (`count@util.c`, `helper@main.c`; the file name without its folder) to pick one copy in Watch, `--until`, `--bp` and `--dump`. `basil-sim` refuses the bare name of such a symbol (section 10). An `extern` declaration adds nothing: the variable is the one its defining file describes (tested at `-O0` on a PIC18 and a PIC16 part) |
+| Programs of several `.c` files | Yes | Each file's routines, globals and lines come from that file. A `static` variable that two files both define (`static int count;` in each) appears twice in the Variables tab, each named with its file (`count (util.c)`). Two `static` routines of one name are told apart the same way in the call stack. Watch reads the copy belonging to the file of the routine the PC is in, and names that file. Write `name@file.c` (`count@util.c`, `helper@main.c`; the file name without its folder) to pick one copy in Watch, `--until`, `--bp` and `--dump`. `basil-sim` refuses the bare name of such a symbol (section 11). An `extern` declaration adds nothing: the variable is the one its defining file describes (tested at `-O0` on a PIC18 and a PIC16 part) |
 | Software stack (`-mstack=reentrant`, `-mstack=hybrid`) | Yes | The parameters and locals XC8 keeps on the stack are read from the frame of each call: the current routine's, and every caller's, one per level of a recursion (tested at `-O0` on a PIC18 and a PIC16 part, reentrant and hybrid, and a tail call at `-O3`). See *Software stack* below |
 | Optimised builds (`-O1` and up) | Yes | XC8 4.00 still gives every variable it describes a fixed address, so the Variables tab and Watch read the right values (tested at `-O1`, `-O2`, `-Os` and `-O3` on a PIC18 and a PIC16 part) | The optimiser merges and reorders lines, so stepping jumps about. A local the compiler folds into a constant has no entry at all (at `-O0` too). At `-O2` and above the compiler overlays the locals of routines that are not running, so a routine's locals and parameters are meaningful only while it is on the call stack; a global the compiler folds away (`total` at `-Os`/`-O3`) has no entry. |
 
@@ -182,7 +183,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |
 | dsPIC33CK | 33CK64MC105 | dsPIC33 (16-bit, DSP engine) | The core with its DSP engine, interrupt controller, oscillator/PLL, UART1-3, ADC, Timer1, NVM and watchdog; one instruction cycle is two Fosc clocks. Open problems are listed in `docs/APP-PROBLEMS.md` |
 
-The window's device box lists only the parts whose file name starts `18F` or `16F`, so the `16LF…` and `18LF…` parts can be used with `basil-sim --device 16LF18346` but are not offered by `pic-sim`'s box.
+The window's device box lists only the parts whose file name starts `18F`, `16F` or `DSPIC`, so the `16LF…` and `18LF…` parts can be used with `basil-sim --device 16LF18346` but are not offered by `pic-sim`'s box. The dsPIC33CK64MC105 is listed as `DSPIC33CK64MC105` (section 10).
 
 Device files are generated from Microchip's device packs by `tools/devgen` and cross-checked against the data sheets; they are never edited by hand (`docs/DEVICE-FORMAT.md`). Each carries the memory map, the special function registers with reset values and read/write masks, the configuration words, the interrupt vectors and the pin list.
 
@@ -454,7 +455,7 @@ The program runs from reset until it stops, then `basil-sim` prints a report and
 | Option | Default | Meaning |
 |---|---|---|
 | `prog.hex` / `prog.elf` | required | The program. Given an `.elf`, the hex beside it (or in `dist/`) is loaded; exactly one may be given |
-| `--device PART` | `18F27Q10` | The part, as the name of a file in `devices/` without `.toml` (`18F16Q41`, `16F17146`, `16LF18346`). The part is **not** taken from the ELF here, so give the right one |
+| `--device PART` | The ELF's part, else `18F27Q10` | The part, as the name of a file in `devices/` without `.toml` (`18F16Q41`, `16F17146`, `16LF18346`, `DSPIC33CK64MC105`). Without it, the part is the one the program's ELF names (as in `pic-sim` and the debug adapter), or the one a COFF build's log names; a bare hex runs on the PIC18F27Q10 |
 | `--devices DIR` | see section 2 | Folder holding the device files (else `PICSIM_DEVICES`, `devices/` beside the executable, `../share/picsim/devices`, then the workspace) |
 | `--asm FILE` | `<hex>.S` | The assembly listing to take symbols from |
 | `--until SYMBOL` | `__halt` | Stop when the program counter reaches this symbol, which must exist in the listing or ELF or the run does not start. A routine's name stops the run when the routine is **entered**, including by a call (useful for C). When no `--until` is given and the program has no `__halt` (a C program), the run is not stopped by a symbol: it lasts `--max-cycles`, with a note on standard error |
@@ -467,7 +468,7 @@ The program runs from reset until it stops, then `basil-sim` prints a report and
 | `--trace-regs NAME,…` | see below | The registers each `--trace` line shows, by data-sheet name; a name the part does not have is an error before the run |
 | `--config` | off | Print the configuration words and the oscillator and watchdog registers they set (PIC18 only) |
 | `--speed max\|R` | `max` | Limit the run to a fraction of real time: `1` is real time, `0.5`, `1/10`, `0.001` … |
-| `--fosc MHZ` | Firmware | Override Fosc for simulation timing and pacing; at most 32 MHz on a PIC16 or 64 MHz on a PIC18 |
+| `--fosc MHZ` | Firmware | Override Fosc for simulation timing and pacing; at most 32 MHz on a PIC16, 64 MHz on a PIC18 or 200 MHz on the dsPIC33 |
 | `--strict` | off | Stop after the first instruction that accesses an unmodelled SFR; report its name and exit with status 3 (also applies to tracing) |
 | `--help`, `-h` | | Print the synopsis and a line for each option, and exit |
 | `--version`, `-V` | | Print `basil-sim <version>` and exit |
@@ -836,18 +837,18 @@ See section 8.
 
 ## What each family accepts
 
-| Section | PIC18 Q10 | PIC18 Q41 | PIC18 K22 | PIC16 |
-|---|---|---|---|---|
-| `[[pin]]`, `[[port]]`, `[[bounce]]`, `[[clock]]` | yes | yes | yes | yes |
-| `[[uart]]`, `[[uart_device]]` | yes | yes | yes | yes |
-| `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes |
-| `[[led]]`, `[[oled]]` | yes | yes | yes | yes |
-| `[[i2c]]`, `[[spi]]` | yes | yes | yes | **no** |
-| `[[analog]]` (comparators) | yes | yes | — | **no** |
-| `[[mclr]]` | yes | yes | yes | **no** |
-| `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) |
+| Section | PIC18 Q10 | PIC18 Q41 | PIC18 K22 | PIC16 | dsPIC33 |
+|---|---|---|---|---|---|
+| `[[pin]]`, `[[port]]`, `[[bounce]]`, `[[clock]]` | yes | yes | yes | yes | `[[pin]]`, `[[port]]` only |
+| `[[uart]]`, `[[uart_device]]` | yes | yes | yes | yes | `[[uart]]` only |
+| `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes | yes (`channel` is the AN number) |
+| `[[led]]`, `[[oled]]` | yes | yes | yes | yes | **no** |
+| `[[i2c]]`, `[[spi]]` | yes | yes | yes | **no** | **no** |
+| `[[analog]]` (comparators) | yes | yes | — | **no** | **no** |
+| `[[mclr]]` | yes | yes | yes | **no** | **no** |
+| `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) | **no** |
 
-On a PIC16 part a section marked *no* is an **error** (`[[spi]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
+On a PIC16 or dsPIC33 part a section marked *no* is an **error** (`[[spi]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
 
 ## Examples from the repository
 
@@ -902,6 +903,8 @@ The display is 128 columns by 64 or 32 rows. **The pins you give must be the pin
 
 # 9. What is simulated
 
+This chapter covers the PIC16 and PIC18. The dsPIC33 is described in section 10.
+
 ## Time
 
 * The unit is the instruction cycle (`Fosc / 4`). Instructions take the cycle counts in the data sheet's instruction tables: one cycle for most; two for branches, calls, returns, table reads and writes and `MOVFF` on PIC18; extra cycles for a taken skip; one extra for a PIC16 access to program flash through an indirect register.
@@ -938,7 +941,7 @@ Models exist for the following; a register of anything else is plain storage tha
 | CWG1 | yes | yes, with source limits below | — | — |
 | Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | — |
 | CLC1–CLC8 | yes | CLC1–CLC4 through CLCSELECT | — | — |
-| CLB (PIC16F131xx, 132xx) | — | — | — | yes: 32 BLEs, input edge detectors, 3-bit counter, software inputs and outputs, PPS outputs and interrupts, driven by a `[clb]` netlist in the stimulus file (section 10); the Synthesizer's bitstream is not read; no clock, gate or trigger connections to other peripherals |
+| CLB (PIC16F131xx, 132xx) | — | — | — | yes: 32 BLEs, input edge detectors, 3-bit counter, software inputs and outputs, PPS outputs and interrupts, driven by a `[clb]` netlist in the stimulus file (section 7); the Synthesizer's bitstream is not read; no clock, gate or trigger connections to other peripherals |
 | Watchdog (windowed on Q10 and Q41) and the resets it causes | yes | yes | yes: WDTEN, SWDTEN, configuration postscaler | yes: windowed WWDT (PIC16F131xx, PIC16F132xx, PIC16F171xx) or single-register WDT (PIC16F152xx, PIC16F183xx, PIC16F180x6) |
 | CRC and memory scanner | yes | 1–32-bit CRC with flash/EEPROM scanner, priority arbitration and selected triggers | — | — |
 | DMA | — | four channels, with limits below | — | — |
@@ -991,7 +994,193 @@ The simulator follows the data sheet. Where it differs from MDB it says so in `d
 
 ---
 
-# 10. Troubleshooting
+# 10. The dsPIC33
+
+The simulator also runs one 16-bit part, the **dsPIC33CK64MC105**. Its core, its peripherals and the tools around it differ enough from the PIC16 and PIC18 that this chapter describes them on their own. Where it says nothing, the earlier chapters apply. The dsPIC33 support is newer than the rest: `docs/APP-PROBLEMS.md` lists the problems still open.
+
+## What is different at a glance
+
+| | PIC16 / PIC18 | dsPIC33CK64MC105 |
+|---|---|---|
+| Instruction cycle | Fosc / 4 | **Fosc / 2** (DS70005399D section 9.2) |
+| Highest clock (`--fosc`, `fosc_mhz`, the window's Fosc box) | 32 / 64 MHz | 200 MHz |
+| Part taken from the ELF | Yes | Yes, from an XC-DSC or basil ELF. A bare hex needs `--device DSPIC33CK64MC105` |
+| Source view, line stepping, Variables tab | With `basil -g` or XC8 `-g` | With XC-DSC `-g`. basil's dsPIC ELF has no debug information yet |
+| Pins, Peripherals, Waves, Board, Watch and Debugger tabs; LEDs and OLED | Yes | **No** |
+| Stimulus sections | Section 7 | `[[pin]]`, `[[port]]`, `[[uart]]`, `[[adc]]` and `fosc_mhz` only |
+| `basil-sim --config` | PIC18 | Refused |
+
+## Building a program
+
+**With basil.** Put `Device = dsPIC33CK64MC105` in the program. basil writes:
+
+| File | What the simulator takes from it |
+|---|---|
+| `prog.hex` | The program image and the configuration words. Each instruction is four bytes of the hex file, at twice its program address |
+| `prog.S` | The variables: one `.equ` line each, such as `.equ ECHO_GOT, 0x1047 ; got (1 bytes)` |
+| `prog.map` | The routines and labels, among them `__halt` |
+| `prog.elf` | The part. basil's dsPIC ELF has no debug sections, so `-g` adds no source lines or variables |
+
+A variable is named as the listing names it: the program's name and the variable's in capitals (`ECHO_GOT` for `got` in `Program Echo`), and a library's variables after the library (`SERIAL_RXBYTE`). Use those names with `--dump`, and the map's names (`__halt`, routine labels) with `--until` and `--bp`. Without an ELF, give the part: `basil-sim prog.hex --device DSPIC33CK64MC105`.
+
+**With MPLAB XC-DSC.** Build with `-g` and write the hex with the same device pack:
+
+```
+xc-dsc-gcc -mcpu=33CK64MC105 -mdfp=<pack>/xc16 -g -O0 prog.c -o prog.elf -Wl,--script=p33CK64MC105.gld
+xc-dsc-bin2hex -mdfp=<pack>/xc16 prog.elf
+```
+
+Without `-mdfp`, `xc-dsc-bin2hex` prints `Could not open resource file` and writes a hex file that does not run. Load the `.elf` or the `.hex` beside it. The simulator reads from the ELF:
+
+* the part;
+* the source lines, for the Source view, line stepping and breakpoints on a C line;
+* the routines, for `--until`, `--bp` and the call stack, by their C names (`main`, not `_main`);
+* the global variables with their types, structures included;
+* the parameters and locals of every live call, one set per level of a recursion. XC-DSC keeps them at offsets from W14, which each routine's `LNK` points at its frame. They are known from the routine's first instruction after the `LNK` until its `ULNK`. Below an interrupt handler or a routine without debug information (a library routine), the callers are shown without their locals.
+* the `const` data XC-DSC keeps in program memory, read through the PSV window (8000h up) with the `DSRPAG` the program set.
+
+An XC16 ELF is read the same way (not tested).
+
+`--dump` takes a global's name (`--dump total:2`). Optimised builds may keep variables in registers, which the simulator does not follow. A C program has no `__halt`, so `basil-sim` runs it for `--max-cycles` unless `--until` names a routine.
+
+## Running it from the command line
+
+`basil-sim` takes the options of section 6, with these differences:
+
+* `--fosc` goes up to 200 MHz.
+* `--config` is refused (`--config is not supported for dsPIC33 parts yet`).
+* `--trace` lines show the program address, the instruction, its cycles and W0 to W15, then `SR` and `CORCON` unless `--trace-regs` names other registers:
+
+  ```
+         4 0002EE  mov #4190,w15                      +1 W=0000 … 0000 105E SR=0000 CORCON=0020
+  ```
+
+* A `--bp` line gives the hit number, the symbol, the cycle count and the stack pointer. basil's handler for `Interrupt T1()` is `__T1Interrupt` in the map:
+
+  ```
+  $ basil-sim isr_timer1.hex --device DSPIC33CK64MC105 --bp __T1Interrupt
+  bp 1 __T1Interrupt cycles 127 sp 0x1008
+  ```
+
+* The report has the stop line, the `--dump` values, a `tx1:` … `tx3:` line for each UART that sent something, the notes, and the unmodelled SFRs the program touched. There are no `spi`, `i2c`, `pins`, `led` or `oled` lines.
+
+An example: a program that sends `Ready`, waits for one character and echoes it.
+
+```toml
+# echo33.stim.toml
+fosc_mhz = 8        # the program runs the FRC at 8 MHz; needed for "5ms"
+[[uart]]
+port = 1
+at = "5ms"
+bytes = "A"
+```
+
+```
+$ basil-sim echo33.hex --device DSPIC33CK64MC105 --stim echo33.stim.toml --dump ECHO_GOT
+stop: Halt  cycles: 33426  instructions: 16211
+ECHO_GOT = 65  (41)
+tx1: Ready\r\nA
+note: unmodelled SFRs touched: RPINR18 RPOR3
+```
+
+The run reached `__halt`, so the exit status is 0. `RPINR18` and `RPOR3` are the pin routing (PPS) registers the serial library sets. They are plain storage here, because the UART model sends and receives characters, not pin levels.
+
+## The window
+
+The device box lists `DSPIC33CK64MC105`, and loading an ELF built for it selects it. Load, Run, Pause, Step, Reset, the run speeds, the stopwatch and breakpoints work as in section 5. The window has a layout of its own:
+
+* **CPU panel:** PC, W0 to W15 in hex and as signed numbers, SR with the CPU priority (IPL) and the flags `OA OB SA SB DA DC RA N OV Z C`, the accumulators ACCA and ACCB (40 bits), CORCON, the cycle and instruction counts, Fosc, the simulated time, the stopwatch, the call stack and the notes.
+* **Program pane:** the disassembly, with the routines and labels of the listing and map, and the Source view when the ELF has source lines (an XC-DSC build). Click a line to set or clear a breakpoint. Line, Line over and Out need the source lines.
+* **Tabs:** **Memory** (data space 0000h to 2FFFh), **SFRs** (16-bit words in hex and binary, a name filter and *changed only*), **Variables** (the globals and the locals of each call of an XC-DSC program) and **Terminal** (what UART1 to UART3 sent, and a line to type characters for a receiver).
+* **Step over** runs a `CALL` or `RCALL` until it returns to the frame it was made from. A recursive call that returns to the same address does not end it, but a breakpoint there does.
+* **Fosc override MHz** goes up to 200. 0 follows the firmware's oscillator settings. Loading a program puts the stimulus file's `fosc_mhz` in the box, or 0 when the file has none.
+
+Registers and memory can be read but not edited in the window, and there are no watchpoints or conditions.
+
+## Debugging in VS Code
+
+With an ELF, the launch configuration needs no `device`. For a bare hex, name the part:
+
+```json
+{ "type": "basil-sim", "request": "launch", "program": "${workspaceFolder}/echo33.hex",
+  "device": "DSPIC33CK64MC105", "stimulus": "${workspaceFolder}/echo33.stim.toml" }
+```
+
+Continue, Pause, Restart and instruction breakpoints always work. For an XC-DSC program the adapter also gives:
+
+* breakpoints on C lines and line stepping;
+* the call stack with each routine and line;
+* the Variables view, with the globals and the locals of the selected frame;
+* `evaluate` of a variable's name;
+* data breakpoints on a global.
+
+A basil program has no source lines: *Step Into* and *Step Over* go by instruction, the call stack shows addresses, and the Variables view is empty.
+
+## The core
+
+* **Instructions:** the dsPIC33C instruction set of the *16-bit MCU and DSC Programmer's Reference Manual* (DS70000157G), decoded as the XC-DSC assembler encodes it. Cycle counts follow its tables and were checked against MDB with random programs (`scripts/dspic_diff.py`). Two-word instructions, the read-after-write stall (one cycle when an instruction uses as an address a W register that the instruction before it wrote), `REPEAT`, `DO` loops nested four deep, `DISI`, the divide steps and the shadow registers of `PUSH.S` and `POP.S` are modelled.
+* **DSP engine:** the two 40-bit accumulators, the MAC class (`MAC`, `MSC`, `MPY`, `MPY.N`, `ED`, `EDAC`, `MOVSAC`, `CLR`) with X and Y prefetches and write-back, the accumulator instructions (`ADD`, `SUB`, `NEG`, `LAC`, `SAC`, `SFTAC`, `MAX`, `MIN`, `MINZ`, `NORM`), saturation, rounding, signed, unsigned and mixed multiplies, integer and fractional modes, and modulo and bit-reversed addressing.
+* **Memory:** SFRs from 0000h to 0FFFh, then the 8 KB of RAM from 1000h to 2FFFh that the device file gives. Program memory is visible through `DSRPAG` from 8000h up, and read and written with the table instructions. A misaligned word access, an access to unimplemented data memory or a read through `DSRPAG` = 0 raises the address error trap. Data writes at 8000h and up are ignored.
+* **Stack:** W15 starts at 1000h after every Reset (DS70005399D section 4.5.1.2), and bit 0 of W15 is always 0 (the note to its Figure 4-9). Once `SPLIM` has been written, a push past it is a stack error trap, and so is a stack pointer that goes below 1000h (DS70005158C sections 5.3 and 5.4). An interrupt or trap whose stacking passes `SPLIM` is a stack error too. Its frame is still written, so the handler can return.
+* **Interrupts:** the flag, enable and priority registers (`IFSx`, `IECx`, `IPCx`), priorities 1 to 7 against the CPU priority, the global enable `INTCON2.GIE`, `DISI`, nesting (`NSTDIS`), `INTTREG` and the vector table. The four alternate register sets switch in on interrupt entry at the priority that the configuration register `FALTREG` assigns to them (DS70005399D Register 28-15), and `CTXTSWP` switches them by hand.
+* **Traps** go through the vectors of DS70005399D Figure 7-1:
+  * The address error trap.
+  * The stack error trap.
+  * The math error trap: a divide by zero, an `SFTAC` shift outside -16 to 16, or an accumulator overflow with its trap enabled.
+  * The generic soft trap: a fifth nested `DO`.
+
+  Nothing raises the oscillator failure or generic hard trap. Every trap is entered at the highest CPU priority instead of at its own level (open in `docs/APP-PROBLEMS.md`).
+* **An instruction word that no instruction uses** resets the part with `IOPUWR` set in `RCON` (DS70005399D section 6.0 and Register 6-1), and a note names the word and its address. The Reset for an uninitialized W register used as a pointer is not modelled.
+* **Resets:** the `RESET` instruction (`SWR`), an illegal opcode (`IOPUWR`) and the watchdog (`WDTO`) reset the core and the SFRs and keep program memory and RAM. The cause flags in `RCON` collect across Resets. The window's Reset (and the debug adapter's Restart) is a power-on Reset that reloads the program. MCLR, brown-out, trap conflict, configuration mismatch and uninitialized-W Resets are not modelled.
+
+## Peripherals
+
+A register of anything not listed here is plain storage and is reported as an unmodelled SFR. Among them are the SCCP timers, SPI, I2C, PWM, the comparators, DMA, CRC, the CLC and the pin routing (PPS).
+
+| Peripheral | What is modelled | Not modelled |
+|---|---|---|
+| Ports A to D | `PORTx`, `LATx`, `TRISx`, `ANSELx`, `ODCx` for the pins the device file gives. A digital input reads what the stimulus drives (0 when nothing does), an analog input (`ANSELx` and `TRISx` bits set) reads 0 (DS70005399D section 8.2), an output its latch. `ANSELx` holds only the pins with an analog function. Writing `PORTx` writes `LATx` | Pull-ups, pull-downs and change notification |
+| Timer1 | `TMR1`, `PR1`, `T1CON` with the 1:1, 1:8, 1:64 and 1:256 prescaler (DS70005399D Register 19-1). The match with `PR1` clears the counter and sets `T1IF`. The timer holds in Sleep, except as an asynchronous counter of the FRC (`TCS` = 1, `TSYNC` = 0, `TECS` = 11, DS70005399D section 19.0), and in Idle when `SIDL` is set | The T1CK pin (the timer stops), the FOSC and FRC clocks of `TECS` (counted as the instruction clock), the gate and the asynchronous mode |
+| UART1 to UART3 | Asynchronous 8- or 9-bit characters, the baud rate generator (`BRGH`), one or two Stop bits, the transmit and receive FIFOs, the status flags, overrun and framing errors and the interrupt requests. Characters come from `[[uart]]` and the window's Terminal. The baud clock stops in Sleep unless `SLPEN` (UxMODEH) is set, and in Idle when `USIDL` (UxMODE) is set (DS70005399D Registers 15-1 and 15-2): a character being sent waits, and one arriving is lost | The pins (the UARTs need no PPS here). Parity is not computed or checked. The wake-up on an RX edge (`WAKE`). The LIN, IrDA, DMX and smart-card modes |
+| ADC | The shared core started by the software channel trigger (`ADCON3L.CNVRTCH`), results in `ADCBUFn`, the ready flags of `ADSTATL`/`ADSTATH` (cleared by reading the result) and the channel interrupts. The code comes from `[[adc]]` | Triggers from other modules, scan, the comparators and the oversampling filters. A conversion takes `SHRSAMC` + 16 TAD at a fixed TAD of two instruction cycles, whatever the ADC clock set-up |
+| Oscillator | `OSCCON` with its two unlock sequences (DS70005399D section 9.9), clock switching, the FRC divider and the PLL Config `FCKSM` = 1x (the erased value) disables clock switching (DS70005399D Register 28-5): `OSWEN` then stays clear and a note says so | The FRC counts as exactly 8 MHz, and a primary oscillator (EC, XT, HS) as 8 MHz too, with a note: give `fosc_mhz` or `--fosc`. A switch completes 64 instruction cycles after `OSWEN` is set. No fail-safe clock monitor |
+| Watchdog | Enabled by the configuration (`FWDTEN`) or by `WDTCONL.ON`. A period of 2^`RUNDIV` ms while running and 2^`SLPDIV` ms in Sleep or Idle (`WDTCONL`, loaded from `RWDTPS` and `SWDTPS` at a Reset), counted in milliseconds of the 32 kHz LPRC (DS70005250 section 3.5). A time-out resets the running part, and wakes a sleeping part with `WDTO` set. `CLRWDT` and entering Sleep or Idle clear it (DS70005399D section 27.2) | The window mode and the `RCLKSEL` clock choice |
+| Flash self-programming | The `NVMKEY` sequence 55h, AAh, the write latches loaded with `TBLWTL`/`TBLWTH`, double-word programming and page erase (1024 instructions, DS70005399D section 5.0). `WRERR` is set by a write without the key sequence, and `NVMIF` at the end | Row programming and the programming time: an operation finishes at once |
+| Sleep and Idle | `PWRSAV #0` and `#1` stop the CPU until an enabled interrupt, a trap or the watchdog wakes it, with the `SLEEP` or `IDLE` flag in `RCON`. Sleep stops Timer1 and the UARTs as above, Idle only those with their Stop-in-Idle bit set (DS70005399D sections 27.2.1 and 27.2.2). A Sleep that nothing can end stops the run (`stop: Sleep`) | The ADC and a clock switch carry on in Sleep. The voltage regulator modes (`VREGS`, `LPWREN`) |
+
+While the part sleeps, a run moves straight to the next thing a peripheral does instead of counting the cycles one by one, unless a watchpoint, condition or recording is set.
+
+## Stimulus
+
+On a dsPIC33 a stimulus file may hold:
+
+* **`[[pin]]` and `[[port]]`:** `bit` is 0 to 15. A `[[port]]` without `mask` drives every pin the port has. A `[[pin]]`, or a `mask` or `value` that names a pin the port does not have, is an error.
+* **`[[uart]]`:** `port` 1 to 3 is UART1 to UART3. A character whose Start bit falls while the receiver is off (`URXEN` = 0 or the UART off) is lost.
+* **`[[adc]]`:** `channel` is the AN number, the value written to `ADCON3L.CNVCHSEL`, and `value` a 12-bit code. Without an entry, AN16 (the temperature sensor) converts as 1100 and AN17 (the 1.2 V band gap, DS70005399D Figure 12-2) as 1489, which is 1.2 V against a 3.3 V AVDD. Any other channel converts as 0.
+* **`fosc_mhz`:** up to 200. Physical times (`"5ms"`) are converted at Fosc / 2 instruction cycles per second.
+
+Every other section is an error (`[[spi]] is not modelled on dsPIC33 parts yet`), rather than being ignored.
+
+## Configuration words
+
+The hex file's configuration words set the oscillator after a Reset (`FNOSC`), whether the clock may be switched (`FCKSM`), the watchdog (`FWDTEN`, `RWDTPS`, `SWDTPS`, `RCLKSEL` into `WDTCONL`) and the alternate register sets (`FALTREG`). The others, including code protection, have no effect. An erased configuration selects the FRC with its divider (`FNOSC` = 111, DS70005399D Table 9-1).
+
+## Deliberate differences from MDB
+
+The simulator follows Microchip's documents where MDB differs from them:
+
+* **W15 after a Reset:** 1000h. The device file and MDB give 0800h, in the SFR space, where the first `RETURN` would be a stack underflow.
+* **Stack underflow:** a stack pointer below 1000h is a stack error trap. MDB does not trap.
+* **Bit 0 of W15:** always 0. MDB keeps a 1 written there.
+* **`ED`/`EDAC`:** leave `C` and `DC` in SR alone. MDB sets them.
+* **Interrupt entry:** switches to the alternate register set that `FALTREG` assigns. MDB does not switch.
+* **`CTXTSWP`:** also swaps the accumulators and the DSP bits of CORCON with W0 to W14. MDB swaps W0 to W14 only.
+
+In random-program runs against MDB a few results and cycle counts still differ (F7 and F8 in `docs/APP-PROBLEMS.md`, and some not yet explained).
+
+---
+
+# 11. Troubleshooting
 
 | Symptom | Cause and remedy |
 |---|---|
@@ -1015,7 +1204,7 @@ The simulator follows the data sheet. Where it differs from MDB it says so in `d
 
 ---
 
-# 11. Appendix A: quick reference
+# 12. Appendix A: quick reference
 
 ## pic-sim controls
 
@@ -1067,7 +1256,7 @@ The simulator follows the data sheet. Where it differs from MDB it says so in `d
 
 ---
 
-# 12. Appendix B: example session
+# 13. Appendix B: example session
 
 The repository's `crates/picsim/tests/data/zed_g.hex` is a clock/calendar program for an external I2C real-time clock chip, built with `basil -g`. Running it on a simulated PIC18F27Q10 with nothing attached to the I2C bus:
 

@@ -175,13 +175,22 @@ impl Dspic {
         }
     }
 
-    pub(crate) fn uart_advance(&mut self) {
+    /// Runs the UARTs over the last `dc` cycles, up to now.
+    pub(crate) fn uart_advance(&mut self, dc: u64) {
         let now = self.cycles;
         for n in 0..3 {
             if !self.p.has_uart[n] {
                 continue;
             }
             if !self.u_on(n) {
+                self.uart_drop_rx(n, now);
+                continue;
+            }
+            if self.u_stopped(n) {
+                // the baud clock is stopped: a character being sent waits, one arriving is not sampled
+                if let Some((c, done)) = self.p.uart[n].shifting {
+                    self.p.uart[n].shifting = Some((c, done + dc));
+                }
                 self.uart_drop_rx(n, now);
                 continue;
             }
@@ -247,6 +256,14 @@ impl Dspic {
         }
     }
 
+    /// True when the power-saving mode stops UART `n`: Sleep unless SLPEN (UxMODEH bit 15) keeps its baud clock running,
+    /// Idle with USIDL (UxMODE bit 13) set (DS70005399D Registers 15-1, 15-2). The wake-up on a falling RX edge (WAKE) is
+    /// not modelled.
+    fn u_stopped(&self, n: usize) -> bool {
+        let b = Self::u_base(n);
+        self.clock_off(self.u_word(b) & 0x2000 != 0, self.u_word(b + 2) & 0x8000 != 0)
+    }
+
     /// With the receiver off (URXEN = 0 or the UART off) the line is not watched: a character in flight and every stimulus
     /// character whose Start bit falls before `now` are lost, as on the wire (the PIC UART models do the same).
     fn uart_drop_rx(&mut self, n: usize, now: u64) {
@@ -267,11 +284,11 @@ impl Dspic {
     }
 
     /// The earliest cycle at which a UART finishes sending or receiving a character, or a stimulus character starts:
-    /// what `uart_advance` acts on next. A UART that is off has nothing to come (`u64::MAX`).
+    /// what `uart_advance` acts on next. A UART that is off, or stopped by Sleep or Idle, has nothing to come (`u64::MAX`).
     pub(crate) fn uart_next(&self) -> u64 {
         let mut t = u64::MAX;
         for n in 0..3 {
-            if !self.p.has_uart[n] || !self.u_on(n) {
+            if !self.p.has_uart[n] || !self.u_on(n) || self.u_stopped(n) {
                 continue;
             }
             let st = &self.p.uart[n];

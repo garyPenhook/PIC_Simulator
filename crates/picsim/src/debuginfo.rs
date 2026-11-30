@@ -122,8 +122,15 @@ impl DebugInfo {
     pub fn from_elf(bytes: &[u8]) -> Result<Self, String> {
         let lines = LineMap::from_elf(bytes).unwrap_or_default();
         let obj = object::File::parse(bytes).map_err(|e| e.to_string())?;
+        // every debug section, unpadded on a dsPIC ELF (`lines::debug_section`), kept here while `dwarf` borrows them
+        let sections: std::collections::HashMap<&str, std::borrow::Cow<'_, [u8]>> = obj
+            .sections()
+            .filter_map(|s| s.name().ok())
+            .filter(|n| n.starts_with(".debug_"))
+            .filter_map(|n| crate::lines::debug_section(bytes, &obj, n).map(|d| (n, d)))
+            .collect();
         let load = |id: gimli::SectionId| -> Result<R<'_>, gimli::Error> {
-            let data = obj.section_by_name(id.name()).and_then(|s| s.data().ok()).unwrap_or(&[]);
+            let data = sections.get(id.name()).map_or(&[][..], |d| &d[..]);
             Ok(EndianSlice::new(data, LittleEndian))
         };
         let dwarf = gimli::Dwarf::load(load).map_err(|e| e.to_string())?;
@@ -153,6 +160,7 @@ impl DebugInfo {
             // device header, which holds every SFR as a variable.
             let mut ours = false;
             let mut xc8 = false;
+            let mut xcdsc = false;
             let mut cur_func: Option<usize> = None;
             let mut func_depth = 0isize;
             while let Some(e) = entries.next_dfs().map_err(|e| e.to_string())? {
@@ -166,7 +174,10 @@ impl DebugInfo {
                         let producer = text(gimli::DW_AT_producer);
                         // XC8 writes a unit per C file; only those (not the `.s` or `.h` units) hold the program's routines and variables.
                         xc8 = producer.starts_with("Microchip MPLAB XC8");
-                        ours = producer == "basil" || (producer.starts_with("Microchip MPLAB XC8") && text(gimli::DW_AT_name).to_ascii_lowercase().ends_with(".c"));
+                        // XC-DSC (dsPIC33) is GCC: "GNU C99 8.3.1 (XC-DSC, Microchip v4.00.00) ..."; XC16 before it the same
+                        xcdsc = producer.contains("(XC-DSC") || producer.contains("(XC16");
+                        let c_file = text(gimli::DW_AT_name).to_ascii_lowercase().ends_with(".c");
+                        ours = producer == "basil" || ((xc8 || xcdsc) && c_file);
                         if ours {
                             info.units.push(text(gimli::DW_AT_name));
                         }
@@ -198,10 +209,18 @@ impl DebugInfo {
                             _ => continue,
                         };
                         // DW_OP_addr <address> (4 bytes on a PIC18, 2 may do on a PIC16), or, for a local on XC8's software
-                        // stack, DW_OP_fbreg <sleb128>: an offset from the routine's frame base.
+                        // stack, DW_OP_fbreg <sleb128>: an offset from the routine's frame base. XC-DSC places a local at
+                        // DW_OP_breg14 <sleb128>, an offset from W14, the frame pointer its LNK sets (`MachineDs::frames`).
                         let (addr, frame) = match (fixed_addr(&ex), ex.first()) {
                             (Some(a), _) => (a, None),
                             (None, Some(&0x91)) if cur_func.is_some() => {
+                                let mut r = EndianSlice::new(&ex[1..], LittleEndian);
+                                match gimli::Reader::read_sleb128(&mut r) {
+                                    Ok(off) if r.is_empty() => (0, Some(off as i32)),
+                                    _ => continue,
+                                }
+                            }
+                            (None, Some(&0x7e)) if xcdsc && cur_func.is_some() => {
                                 let mut r = EndianSlice::new(&ex[1..], LittleEndian);
                                 match gimli::Reader::read_sleb128(&mut r) {
                                     Ok(off) if r.is_empty() => (0, Some(off as i32)),
@@ -216,7 +235,7 @@ impl DebugInfo {
                         let rom = frame.is_none() && xc8 && info.rom.iter().any(|r| (r.0..r.1).contains(&addr)) && !ram.iter().any(|r| (r.0..r.1).contains(&addr));
                         let scope = if e.tag() == gimli::DW_TAG_formal_parameter || cur_func.is_some() { cur_func } else { None };
                         // A global without DW_AT_external is `static` to its file (XC8 writes the attribute for the others).
-                        let file_static = xc8 && scope.is_none() && !matches!(e.attr_value(gimli::DW_AT_external), Some(AttributeValue::Flag(true)));
+                        let file_static = (xc8 || xcdsc) && scope.is_none() && !matches!(e.attr_value(gimli::DW_AT_external), Some(AttributeValue::Flag(true)));
                         info.vars.push(Var { rom, name, addr, bytes: ty.bytes, kind: ty.kind.clone(), elem: ty.elem, array: ty.array, ty: ty.name.clone(), layout: ty.clone(), scope, param: e.tag() == gimli::DW_TAG_formal_parameter, frame, unit: info.units.len().saturating_sub(1), file_static });
                     }
                     _ => {}
@@ -1014,8 +1033,12 @@ pub fn elf_for(program: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// The part an ELF was built for (`18F27Q10`, `16F17146`): from the `.note.microchip` section the linker writes (vendor "Microchip", then
-/// the part), else from the `pic18f27q10.inc` / `pic16f17146.inc` file name the assembler records.
+/// the part), else from the `pic18f27q10.inc` / `pic16f17146.inc` file name the assembler records. A dsPIC33 ELF names its
+/// part by a linker symbol (`crate::hex::dspic_part`): `DSPIC33CK64MC105`.
 pub fn device_of(elf: &[u8]) -> Option<String> {
+    if let Some(p) = crate::hex::dspic_part(elf) {
+        return Some(p);
+    }
     let vendor = b"Microchip\0";
     let mut from = 0;
     while let Some(i) = elf[from..].windows(vendor.len()).position(|w| w == vendor) {

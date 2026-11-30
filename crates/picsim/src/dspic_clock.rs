@@ -38,6 +38,7 @@ impl Dspic {
         let lock = if n == 1 || n == 3 { 0x20 } else { 0 };
         let v = (self.rd(OSCCON) & !0x7700 & !0x20) | n << 12 | n << 8 | lock;
         self.wr(OSCCON, v);
+        self.note_posc();
         self.p.wdt_count = 0;
         // WDTCONL: SLPDIV, CLKSEL and RUNDIV follow the configuration words after a Reset
         let w = (self.rd(self.p.a.wdtconl) & 0x8001)
@@ -47,6 +48,36 @@ impl Dspic {
         if self.p.a.wdtconl != 0 {
             self.wr(self.p.a.wdtconl, w);
         }
+    }
+
+    /// A note when the clock is the primary oscillator (EC, XT or HS, with or without the PLL), whose frequency the
+    /// program does not say: timing then assumes 8 MHz at the oscillator pins unless a clock is given.
+    fn note_posc(&mut self) {
+        const NOTE: &str = "Fosc: primary oscillator (EC/XT/HS): its frequency is unknown; without an explicit override (fosc_mhz, --fosc) timing assumes 8 MHz at the oscillator pins";
+        let cosc = (self.rd(OSCCON) >> 12) & 7;
+        if (cosc == 2 || cosc == 3) && self.p.fosc_override.is_none() {
+            self.notes.insert(NOTE.into());
+        } else {
+            self.notes.remove(NOTE);
+        }
+    }
+
+    /// Runs the part at `f` MHz whatever the oscillator registers say (`--fosc`, the window's Fosc box, a stimulus
+    /// file's `fosc_mhz`).
+    pub fn set_fosc_override(&mut self, f: f64) {
+        self.p.fosc_override = Some(f);
+        self.note_posc();
+    }
+
+    /// Goes back to the clock the oscillator registers give.
+    pub fn clear_fosc_override(&mut self) {
+        self.p.fosc_override = None;
+        self.note_posc();
+    }
+
+    /// Clock switching is allowed: FCKSM[1:0] (FOSC[7:6]) = 1x disables it (DS70005399D Register 28-5).
+    fn switching_enabled(&self) -> bool {
+        self.config_field("FCKSM") & 2 == 0
     }
 
     /// The system oscillator frequency in MHz.
@@ -97,10 +128,14 @@ impl Dspic {
                 (1, 0x57) => self.clock.lo = 2,
                 (2, _) => {
                     // CLKLOCK (7) and OSWEN (0) are writable, CF (3) clearable
-                    old = (old & !0x0089) | (v & 0x0081) | (old & 0x8 & v);
+                    // OSWEN starts a switch only when the configuration allows switching; otherwise it stays clear
+                    let oswen = v & 1 != 0 && self.switching_enabled();
+                    old = (old & !0x0089) | (v & 0x0080) | u16::from(oswen) | (old & 0x8 & v);
                     self.clock.lo = 0;
-                    if v & 1 != 0 {
+                    if oswen {
                         self.clock.switch_at = Some(self.cycles + SWITCH_CYCLES);
+                    } else if v & 1 != 0 {
+                        self.notes.insert("OSCCON: OSWEN set with clock switching disabled (Config FCKSM = 1x): no clock switch".into());
                     }
                 }
                 _ => self.clock.lo = 0,
@@ -120,6 +155,7 @@ impl Dspic {
             let nosc = (con >> 8) & 7;
             let lock = if nosc == 1 || nosc == 3 { 0x20 } else { 0 };
             self.wr(OSCCON, (con & !0x7021) | nosc << 12 | lock);
+            self.note_posc();
         }
     }
 

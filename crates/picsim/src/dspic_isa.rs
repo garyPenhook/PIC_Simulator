@@ -3,7 +3,7 @@
 //! Encodings are those of the 16-Bit MCU and DSC Programmer's Reference Manual (DS70000157G, section 5) for the
 //! dsPIC33C, checked word by word against the MPLAB XC-DSC assembler (`scripts/dspic_encodings.py` writes the
 //! table `tests/data/dspic_encodings.txt` that `tests/dspic_isa.rs` decodes). A word that no instruction uses decodes
-//! to `None`; the core turns that into the illegal-opcode trap.
+//! to `None`; the core treats that as an illegal opcode, which resets the device (`IOPUWR`).
 //!
 //! Program addresses are the values the PC takes: two per instruction word, so the next instruction is `pc + 2`.
 

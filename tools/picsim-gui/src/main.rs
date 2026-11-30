@@ -168,7 +168,7 @@ fn list_devices(dir: &PathBuf) -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".toml") && !n.ends_with(".expect.toml"))
         .map(|n| n.trim_end_matches(".toml").to_string())
-        .filter(|n| n.starts_with("18F") || n.starts_with("16F"))
+        .filter(|n| n.starts_with("18F") || n.starts_with("16F") || n.starts_with("DSPIC"))
         .collect();
     v.sort();
     v
@@ -1343,8 +1343,8 @@ impl App {
         let want = (self.fosc_mhz > 0.0).then(|| f64::from(self.fosc_mhz));
         if m.cpu.p.fosc_override != want {
             match want {
-                Some(f) => m.cpu.p.set_fosc_override(f),
-                None => m.cpu.p.clear_fosc_override(),
+                Some(f) => m.cpu.set_fosc_override(f),
+                None => m.cpu.clear_fosc_override(),
             }
         }
         egui::Panel::left("regs").default_size(260.0).show(ui, |ui| {

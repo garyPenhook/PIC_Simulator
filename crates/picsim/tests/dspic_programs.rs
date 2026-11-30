@@ -359,7 +359,7 @@ fn a_dspic_stimulus_refuses_what_it_cannot_drive() {
         assert!(st.apply_dspic(&d, &mut c).unwrap_err().contains("not modelled"), "{text}");
     }
     let mut c = core();
-    c.p.set_fosc_override(50.0);
+    c.set_fosc_override(50.0);
     Stimulus::parse_for("fosc_mhz = 0\n", &d).unwrap().apply_dspic(&d, &mut c).unwrap();
     assert_eq!(c.p.fosc_override, None);
     assert_eq!(c.fosc_mhz(), 8.0, "the FRC");
@@ -369,7 +369,7 @@ fn a_dspic_stimulus_refuses_what_it_cannot_drive() {
 #[test]
 fn a_reset_keeps_the_clock_override() {
     let mut m = MachineDs::new(dev()).unwrap();
-    m.cpu.p.set_fosc_override(50.0);
+    m.cpu.set_fosc_override(50.0);
     m.reset().unwrap();
     assert_eq!(m.cpu.p.fosc_override, Some(50.0));
 }
@@ -446,14 +446,14 @@ fn an_interrupt_that_pushes_past_splim_is_a_stack_error() {
     }
 }
 
-/// Asleep with Timer1 running, a run goes from event to event: it wakes at the Timer1 match exactly as stepping cycle by
-/// cycle does, and a long period costs no time.
+/// In Idle with Timer1 running, a run goes from event to event: it wakes at the Timer1 match exactly as stepping cycle by
+/// cycle does, and a long period costs no time. (In Sleep Timer1 stops: `timer1_stops_in_sleep_and_with_sidl_in_idle`.)
 #[test]
 fn a_sleep_skips_to_the_next_timer1_match() {
     let setup = |pr1: u16, tckps: u16| {
         let mut m = MachineDs::new(dev()).unwrap();
         m.cpu.set_prog(0xAF20 / 2, 0xFF_FFFF & !(1 << 15)); // FWDTEN off
-        m.cpu.set_prog(0, 0xFE_4000); // pwrsav #0
+        m.cpu.set_prog(0, 0xFE_4001); // pwrsav #1 (Idle)
         m.cpu.set_prog(1, 0); // nop
         m.cpu.set_prog(2, 0x37_FFFF); // bra .
         m.cpu.clock_reset();
@@ -585,12 +585,12 @@ fn a_stack_error_under_a_hard_trap_waits_for_its_handler() {
     assert_eq!(c.pc, 0x400, "taken once the handler is done");
 }
 
-/// With a watchpoint set, a Sleep is not skipped ahead: a watch on TMR1 stops at its first tick.
+/// With a watchpoint set, an Idle is not skipped ahead: a watch on TMR1 stops at its first tick.
 #[test]
 fn a_watchpoint_sees_every_tick_while_the_part_sleeps() {
     let mut m = MachineDs::new(dev()).unwrap();
     m.cpu.set_prog(0xAF20 / 2, 0xFF_FFFF & !(1 << 15)); // FWDTEN off
-    m.cpu.set_prog(0, 0xFE_4000); // pwrsav #0
+    m.cpu.set_prog(0, 0xFE_4001); // pwrsav #1 (Idle)
     m.cpu.clock_reset();
     let (t1con, tmr1, pr1) = (m.cpu.p.a.t1con as u16, m.cpu.p.a.tmr1 as u16, m.cpu.p.a.pr1 as u16);
     m.cpu.wr16(pr1, 0x8000);
@@ -616,4 +616,175 @@ fn uart_streams_queued_behind_another_also_lose_their_characters() {
     c.advance_periph();
     let got: String = c.p.uart[0].rx_fifo.iter().map(|x| x.0 as u8 as char).collect();
     assert_eq!(got, "FGH", "the characters of the first stream that start after the receiver is on; X is lost");
+}
+
+/// An XC-DSC C program (`tests/data/xcdsc_frames.c`): its ELF stores each byte of the DWARF sections followed by a zero,
+/// which the reader drops; then the source lines, routines, globals and the W14-based locals of every live call are read,
+/// one frame per level of a recursion.
+#[test]
+fn an_xc_dsc_program_gives_lines_routines_and_the_locals_of_each_call() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dev = devdesc::Device::load(&root.join("devices/DSPIC33CK64MC105.toml")).unwrap();
+    let mut m = MachineDs::new(dev).unwrap();
+    m.load_hex(&std::fs::read_to_string(data.join("xcdsc_frames.hex")).unwrap()).unwrap();
+    m.load_elf(&data.join("xcdsc_frames.elf")).unwrap();
+    let file = m.debug.lines.source_files().into_iter().find(|f| f.ends_with("xcdsc_frames.c")).cloned().expect("source lines");
+    assert!(file.is_absolute(), "the name XC-DSC gives relative to DW_AT_comp_dir is made absolute: {file:?}");
+    for name in ["main", "add", "fact", "done"] {
+        assert!(m.debug.routine(name).is_some(), "routine {name}");
+    }
+    // line 17 (`r = 1;`) runs once, in the innermost call fact(1)
+    let at = m.debug.lines.first_addr(&file, 17).expect("code for line 17");
+    m.breakpoints.push(at);
+    assert_eq!(m.run(None, 1_000_000), Stop::Breakpoint(at));
+    let mem = m.peek(0, m.cpu.mem.len());
+    let show = |name: &str| m.debug.global(name, None).map(|v| v.show_framed(&mem, &[], &m.debug, None)).unwrap();
+    assert!(show("total").starts_with("45"), "total = {}", show("total"));
+    assert!(show("p").contains("x = 7") && show("p").contains("y = -300"), "p = {}", show("p"));
+    // a const in the PSV window (DW_OP_addr 8000h and up), read through DSRPAG as the CPU reads it
+    assert!(m.debug.global("squares", None).unwrap().addr >= 0x8000);
+    assert!(show("squares").contains("16"), "squares = {}", show("squares"));
+    let frames = m.frames();
+    let fact = m.debug.routine("fact").unwrap();
+    let ns: Vec<String> = frames
+        .iter()
+        .filter(|f| f.func == Some(fact))
+        .map(|f| m.debug.vars.iter().find(|v| v.name == "n" && v.scope == Some(fact)).unwrap().show_framed(&mem, &[], &m.debug, f.base))
+        .collect();
+    assert_eq!(ns.len(), 4, "fact(1) .. fact(4) are live: {frames:?}");
+    for (s, want) in ns.iter().zip(["1", "2", "3", "4"]) {
+        assert!(s.starts_with(want), "n of each call, innermost first: {ns:?}");
+    }
+    // then main, called by the start-up code (which has no debug information)
+    let main = frames.iter().find(|f| f.func == m.debug.routine("main")).expect("main's frame");
+    let i = m.debug.vars.iter().find(|v| v.name == "i").unwrap();
+    assert!(i.show_framed(&mem, &[], &m.debug, main.base).starts_with("10"), "main's i after the loop");
+    // the program is the same as the debug information says: done() is reached
+    let done = m.syms["done"];
+    m.breakpoints.clear();
+    m.until_routine = true;
+    assert_eq!(m.run(Some(done), 1_000_000), Stop::Halt);
+    let mem = m.peek(0, m.cpu.mem.len());
+    assert!(m.debug.global("total", None).unwrap().show_framed(&mem, &[], &m.debug, None).starts_with("85"), "45 + 4! + squares[3]");
+}
+
+/// The power-saving modes stop the modules clocked from the system clock (DS70005399D sections 27.2.1, 27.2.2): Timer1
+/// holds in Sleep, so a Sleep that only its match could end is a dead one, and in Idle it holds when SIDL (T1CON bit 13)
+/// is set. Entering either mode clears the watchdog.
+#[test]
+fn timer1_stops_in_sleep_and_with_sidl_in_idle() {
+    let setup = |pwrsav: u32, t1con: u16| {
+        let mut m = MachineDs::new(dev()).unwrap();
+        m.cpu.set_prog(0xAF20 / 2, 0xFF_FFFF & !(1 << 15)); // FWDTEN off
+        m.cpu.set_prog(0, pwrsav);
+        m.cpu.set_prog(1, 0); // nop
+        m.cpu.set_prog(2, 0x37_FFFF); // bra .
+        m.cpu.clock_reset();
+        let (con, pr) = (m.cpu.p.a.t1con as u16, m.cpu.p.a.pr1 as u16);
+        m.cpu.wr16(pr, 100);
+        m.cpu.wr16(con, t1con);
+        m.cpu.wr16(0x820, 1 << 1); // T1IE: a match would wake the part
+        m
+    };
+    let mut sleep = setup(0xFE_4000, 0x8000);
+    assert_eq!(sleep.run(Some(4), 1_000_000), Stop::Sleep, "nothing runs that could wake it");
+    assert_eq!(sleep.cpu.rd16(sleep.cpu.p.a.tmr1 as u16), 0, "TMR1 held");
+    let mut idle = setup(0xFE_4001, 0x8000);
+    assert_eq!(idle.run(Some(4), 1_000_000), Stop::Halt, "the match wakes it from Idle");
+    let mut sidl = setup(0xFE_4001, 0xA000);
+    assert_eq!(sidl.run(Some(4), 1_000_000), Stop::Sleep, "SIDL stops Timer1 in Idle");
+    // an asynchronous counter of the FRC (TCS = 1, TSYNC = 0, TECS = 11) runs in Sleep (DS70005399D section 19.0)
+    let mut frc = setup(0xFE_4000, 0x8302);
+    assert_eq!(frc.run(Some(4), 1_000_000), Stop::Halt, "the FRC counter's match wakes it from Sleep");
+    let mut sync = setup(0xFE_4000, 0x8306);
+    assert_eq!(sync.run(Some(4), 1_000_000), Stop::Sleep, "synchronised (TSYNC = 1), it stops with the system clock");
+    // the watchdog count starts again at PWRSAV
+    let mut w = setup(0xFE_4001, 0x8000);
+    w.cpu.p.wdt_count = 1234;
+    w.cpu.step();
+    assert_eq!(w.cpu.p.wdt_count, 0);
+}
+
+/// A UART's baud clock stops in Sleep unless SLPEN (UxMODEH bit 15) is set: the character being sent waits, and one
+/// arriving meanwhile is lost (DS70005399D Registers 15-1, 15-2).
+#[test]
+fn a_uart_waits_in_sleep_unless_slpen() {
+    let run = |slpen: bool| {
+        let mut c = core();
+        c.wr16(0x238 + 8, 0); // U1BRG 0, BRGH 0: 16 cycles a bit, 160 a character
+        c.wr16(0x238 + 2, if slpen { 0x8000 } else { 0 });
+        c.wr16(0x238, 0x8030); // UARTEN, UTXEN, URXEN
+        c.wr16(0x238 + 0x10, u16::from(b'A'));
+        c.sleeping = Some(0);
+        assert!(c.uart_feed(1, picsim::periph::RxStream { at: c.cycles + 10, words: vec![u16::from(b'Z')].into(), bit: Some(16), gap: 0, nine: false, bad_stop: false }));
+        let start = c.cycles;
+        c.cycles += 1000;
+        c.advance_periph();
+        let sent_asleep = c.p.tx.iter().count();
+        c.sleeping = None;
+        c.cycles += 1000;
+        c.advance_periph();
+        let got = c.p.uart[0].rx_fifo.len();
+        (sent_asleep, c.p.tx.iter().map(|t| t.1 - start).collect::<Vec<_>>(), got)
+    };
+    let (asleep, at, got) = run(false);
+    assert_eq!(asleep, 0, "nothing goes out while the clock is stopped");
+    assert!(at.len() == 1 && at[0] > 1000, "sent after the wake-up: {at:?}");
+    assert_eq!(got, 0, "the character that arrived asleep is lost");
+    let (asleep, _, got) = run(true);
+    assert_eq!(asleep, 1, "SLPEN: the UART keeps running");
+    assert_eq!(got, 1);
+}
+
+/// An illegal opcode resets the part with IOPUWR (RCON bit 14) set (DS70005399D section 6.0, Register 6-1); program memory
+/// and RAM are kept.
+#[test]
+fn an_illegal_opcode_resets_the_part() {
+    let mut c = core();
+    c.set_prog(0x200 / 2, 0x3F_0000); // DS70000602C 3.8.1: 0x3F in the upper byte is an illegal opcode
+    c.pc = 0x200;
+    c.mem[0x1000] = 0x5A;
+    c.step();
+    assert_eq!(c.pc, 0, "from the reset vector");
+    assert!(c.peek(0xF81) & 0x40 != 0, "IOPUWR");
+    assert_eq!(c.mem[0x1000], 0x5A, "RAM kept");
+    assert!(c.notes.iter().any(|n| n.contains("illegal opcode")), "{:?}", c.notes);
+}
+
+/// A PORTx bit of a pin set as an analog input (ANSELx and TRISx set) reads 0, whatever is driven (DS70005399D section
+/// 8.2); ANSELx holds only the pins with an analog function.
+#[test]
+fn an_analog_input_reads_0() {
+    let mut c = core();
+    let (ansel, tris, port) = (0xE1C_u16, 0xE1E_u16, 0xE20_u16); // ANSELB, TRISB, PORTB
+    assert!(c.pin_feed(b'B', 0, 0xFFFF, 0xFFFF));
+    c.wr16(tris, 0xFFFF);
+    c.cycles += 1;
+    c.advance_periph();
+    let analog = 927; // ANSELB's pins (the device file's implemented bits)
+    c.wr16(ansel, 0xFFFF);
+    assert_eq!(c.rd16(ansel), analog);
+    assert_eq!(c.rd16(port), !analog, "the analog inputs read 0");
+    c.wr16(ansel, 0);
+    assert_eq!(c.rd16(port), 0xFFFF);
+}
+
+/// Config FCKSM = 1x (the erased value) disables clock switching: OSWEN starts no switch (DS70005399D Register 28-5).
+#[test]
+fn fcksm_disables_clock_switching() {
+    for (fosc_word, switches) in [(0xFF_FFFF, false), (0xFF_FFFF & !0x80, true)] {
+        let mut c = core();
+        c.set_prog(0xAF1C / 2, fosc_word); // FOSC: FCKSM is bits 7-6
+        c.clock_reset();
+        for b in [0x78u16, 0x9A] {
+            c.wr8(0xF85, b as u8);
+        }
+        c.wr8(0xF85, 0x01); // NOSC = FRC with PLL
+        for b in [0x46u16, 0x57] {
+            c.wr8(0xF84, b as u8);
+        }
+        c.wr8(0xF84, 0x01); // OSWEN
+        assert_eq!(c.clock.switch_at.is_some(), switches, "FOSC = {fosc_word:06X}");
+    }
 }

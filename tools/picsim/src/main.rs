@@ -18,7 +18,8 @@ usage: basil-sim prog.hex|prog.elf|prog.cof [--device PART] [--devices DIR]
                  [--speed max|RATIO] [--fosc MHZ]
        basil-sim --help | --version
 
-  --device PART         the part, a file in the devices folder without .toml (default 18F27Q10)
+  --device PART         the part, a file in the devices folder without .toml (default: the part
+                        the ELF or a COFF build names, else 18F27Q10)
   --devices DIR         folder holding the device files (else $PICSIM_DEVICES, devices/ beside
                         the executable, ../share/picsim/devices, then the build workspace)
   --asm FILE            assembly listing to take symbols from (default <hex>.S)
@@ -34,7 +35,7 @@ usage: basil-sim prog.hex|prog.elf|prog.cof [--device PART] [--devices DIR]
   --config              print the configuration words (PIC18 only)
   --speed max|R         run at a fraction R of real time (default max)
   --fosc MHZ            override firmware Fosc, up to the family's highest (32 MHz PIC16,
-                        64 MHz PIC18); default follows firmware
+                        64 MHz PIC18, 200 MHz dsPIC33); default follows firmware
   -h, --help            print this help and exit
   -V, --version         print the version and exit
 ";
@@ -100,8 +101,9 @@ fn run() -> Result<ExitCode, String> {
             "--speed" => speed = parse_ratio(&val("--speed")?)?,
             "--fosc" => {
                 let f: f64 = val("--fosc")?.parse().map_err(|_| "bad --fosc (MHz)")?;
-                if !(f > 0.0 && f <= 64.0) {
-                    return Err("--fosc must be in 0..64 MHz".into());
+                // the part's own limit is checked once the device is known (32, 64 or 200 MHz)
+                if !(f > 0.0 && f.is_finite()) {
+                    return Err("--fosc must be a positive number of MHz".into());
                 }
                 fosc = Some(f);
             }
@@ -117,11 +119,24 @@ fn run() -> Result<ExitCode, String> {
         }
     }
     let hex = hex.ok_or_else(|| HELP.split("\n\n").next().unwrap_or(HELP).to_string() + "\n(see --help)")?;
-    if !device_given && let Some(p) = picsim::cofinfo::device_of_listing(&hex) {
-        device = p; // a program built by a BASIC compiler that writes a COFF file: its build log or listing names the part
+    // Without --device the part comes from the program's ELF, as in pic-sim and the debug adapter, or from a COFF build's
+    // log; the default part is only for a bare hex.
+    let mut detected = false;
+    if !device_given
+        && let Some(p) = picsim::debuginfo::elf_for(&hex).and_then(|e| std::fs::read(e).ok()).and_then(|b| picsim::debuginfo::device_of(&b))
+    {
+        if root.join(format!("{p}.toml")).is_file() {
+            (device, detected) = (p, true);
+        } else {
+            eprintln!("note: the ELF names the {p}, which has no device file: running on the {device} (--device picks the part)");
+        }
+    } else if !device_given && let Some(p) = picsim::cofinfo::device_of_listing(&hex) {
+        // a program built by a BASIC compiler that writes a COFF file: its build log or listing names the part
+        (device, detected) = (p, true);
     }
     let path = root.join(format!("{device}.toml"));
-    let dev = devdesc::Device::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let found = if detected { " (the part the program names; --device picks another)" } else { "" };
+    let dev = devdesc::Device::load(&path).map_err(|e| format!("{}: {e}{found}", path.display()))?;
     // Explicit clocks are limited to the device maximum; otherwise follow firmware.
     if fosc.is_some_and(|f| f > dev.fosc_max_mhz()) {
         return Err(format!("--fosc {}: the {} runs at most at {} MHz", fosc.unwrap(), dev.device.name, dev.fosc_max_mhz()));
@@ -454,7 +469,7 @@ fn run_ds(
         m.load_stimulus(&std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?).map_err(|e| format!("{}: {e}", f.display()))?;
     }
     if let Some(f) = fosc {
-        m.cpu.p.set_fosc_override(f);
+        m.cpu.set_fosc_override(f);
     }
     let asm = asm.unwrap_or_else(|| hex.with_extension("S"));
     if let Ok(t) = std::fs::read_to_string(&asm) {

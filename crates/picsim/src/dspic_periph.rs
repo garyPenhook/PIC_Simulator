@@ -33,6 +33,8 @@ pub struct Port {
     pub odc: usize,
     /// bits of the port the part has
     pub mask: u16,
+    /// bits of ANSELx: the pins with an analog function
+    pub analog: u16,
 }
 
 pub struct Periph {
@@ -90,8 +92,9 @@ impl Periph {
                 continue;
             }
             let mask = dev.find_sfr(&format!("PORT{l}")).and_then(|s| s.implemented).map_or(0xFFFF, |m| m as u16);
+            let analog = dev.find_sfr(&format!("ANSEL{l}")).map_or(0, |s| s.implemented.map_or(mask, |m| m as u16));
             let _ = i;
-            a.ports.push(Port { letter: *l as u8, ansel: addr(dev, &format!("ANSEL{l}")), tris, port: addr(dev, &format!("PORT{l}")), lat: addr(dev, &format!("LAT{l}")), odc: addr(dev, &format!("ODC{l}")), mask });
+            a.ports.push(Port { letter: *l as u8, ansel: addr(dev, &format!("ANSEL{l}")), tris, port: addr(dev, &format!("PORT{l}")), lat: addr(dev, &format!("LAT{l}")), odc: addr(dev, &format!("ODC{l}")), mask, analog });
         }
         let mut names = HashMap::new();
         for s in &dev.sfr {
@@ -125,17 +128,6 @@ impl Periph {
     pub fn wdt_woke(&mut self) -> bool {
         std::mem::take(&mut self.wdt_woke)
     }
-
-    /// Runs the part at `f` MHz whatever the oscillator registers say (`--fosc`, the window's Fosc box, a stimulus
-    /// file's `fosc_mhz`).
-    pub fn set_fosc_override(&mut self, f: f64) {
-        self.fosc_override = Some(f);
-    }
-
-    /// Goes back to the clock the oscillator registers give.
-    pub fn clear_fosc_override(&mut self) {
-        self.fosc_override = None;
-    }
 }
 
 impl Dspic {
@@ -166,12 +158,14 @@ impl Dspic {
         None
     }
 
-    /// The pin levels of port `i` as the CPU reads PORTx: an input shows what is driven, an output its latch.
+    /// The pin levels of port `i` as the CPU reads PORTx: a digital input shows what is driven, an output its latch, and
+    /// an analog input (ANSELx and TRISx bits set) reads 0 (DS70005399D section 8.2).
     fn port_read(&self, i: usize) -> u16 {
         let p = &self.p.a.ports[i];
         let tris = self.m16(p.tris);
         let lat = self.m16(p.lat);
-        ((lat & !tris) | (self.p.pins_in[i] & tris)) & p.mask
+        let analog = if p.ansel != 0 { self.m16(p.ansel) & p.analog } else { 0 };
+        ((lat & !tris) | (self.p.pins_in[i] & tris & !analog)) & p.mask
     }
 
     /// Reads an SFR word (not a CPU register).
@@ -243,6 +237,7 @@ impl Dspic {
                     let n = (o & !mask) | (v & mask);
                     self.set16(lat, n & self.p.a.ports[i].mask);
                 }
+                0 => self.set16(a, new & self.p.a.ports[i].analog), // ANSELx: only the pins with an analog function
                 _ => {
                     new &= self.p.a.ports[i].mask;
                     self.set16(a, new);
@@ -302,7 +297,7 @@ impl Dspic {
         self.p.last = now;
         self.timer1(dc);
         self.clock_advance();
-        self.uart_advance();
+        self.uart_advance(dc);
         self.adc_advance();
         self.pins_advance();
         self.wdt_advance(dc);
@@ -314,6 +309,9 @@ impl Dspic {
             return;
         }
         let con = self.m16(a.t1con);
+        if self.clock_off(con & 0x2000 != 0, Self::t1_async(con)) {
+            return; // asleep, or idle with SIDL: the count and the prescaler hold
+        }
         let presc: u64 = [1, 8, 64, 256][((con >> 4) & 3) as usize];
         let tcs = con & 2 != 0;
         // internal clock: Fp = one tick per instruction cycle; TECS selects an external source otherwise (not modelled)
@@ -342,6 +340,13 @@ impl Dspic {
         }
     }
 
+    /// Timer1 as an asynchronous counter of the FRC (TCS = 1, TSYNC = 0, TECS = 11), the mode in which it runs in Sleep
+    /// (DS70005399D section 19.0 and Register 19-1); FP and FOSC stop with the system clock, and the T1CK pin is not
+    /// modelled. The FRC is counted at the instruction rate, as when the part is awake.
+    fn t1_async(con: u16) -> bool {
+        con & 2 != 0 && con & 4 == 0 && (con >> 8) & 3 == 3
+    }
+
     /// The cycle at which Timer1 next matches PR1 (and sets T1IF), when it counts the instruction clock.
     pub(crate) fn timer1_next(&self) -> Option<u64> {
         let a = &self.p.a;
@@ -351,6 +356,9 @@ impl Dspic {
         let con = self.m16(a.t1con);
         if con & 2 != 0 && (con >> 8) & 3 == 0 {
             return None; // T1CK pin: no tick to come
+        }
+        if self.clock_off(con & 0x2000 != 0, Self::t1_async(con)) {
+            return None; // stopped in Sleep, or in Idle with SIDL
         }
         let presc: u64 = [1, 8, 64, 256][((con >> 4) & 3) as usize];
         let (pr, tmr) = (u64::from(self.m16(a.pr1)), u64::from(self.m16(a.tmr1)));

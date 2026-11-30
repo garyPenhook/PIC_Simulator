@@ -96,7 +96,8 @@ pub fn stray_note(dev: &devdesc::Device, img: &Image) -> Option<String> {
 }
 
 /// The parts an ELF's debug information names through the processor include it was built with (`proc/pic18f27q10.inc`
-/// from basil, `proc/pic18f27q10.h` from XC8), upper case without the `PIC` prefix (`18F27Q10`).
+/// from basil, `proc/pic18f27q10.h` from XC8), upper case without the `PIC` prefix (`18F27Q10`), and the dsPIC33 of an
+/// XC-DSC or basil dsPIC ELF (`dspic_part`).
 pub fn elf_parts(bytes: &[u8]) -> std::collections::BTreeSet<String> {
     let key = b"proc/pic";
     let mut out = std::collections::BTreeSet::new();
@@ -110,7 +111,30 @@ pub fn elf_parts(bytes: &[u8]) -> std::collections::BTreeSet<String> {
         }
         i = s;
     }
+    out.extend(dspic_part(bytes));
     out
+}
+
+/// The dsPIC33 an XC-DSC ELF was built for (`DSPIC33CK64MC105`, as the device files are named): the linker defines an
+/// absolute symbol named after the part (`__33CK64MC105`) beside `__dsPIC33C`. Only an ELF of the dsPIC machine
+/// (`EM_DSPIC30F`) is searched.
+pub fn dspic_part(bytes: &[u8]) -> Option<String> {
+    if crate::lines::elf_machine(bytes) != crate::lines::EM_DSPIC {
+        return None;
+    }
+    let key = b"\0__33";
+    let mut i = 0;
+    while let Some(p) = bytes[i..].windows(key.len()).position(|w| w == key) {
+        let s = i + p + 3; // at "33"
+        let n = bytes[s..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+        let name = &bytes[s..s + n];
+        // 33 <two family letters> <digits> <letters> <digits>, ending the symbol name: 33CK64MC105
+        if bytes.get(s + n) == Some(&0) && (8..16).contains(&n) && name[2..4].iter().all(u8::is_ascii_uppercase) && name[4].is_ascii_digit() {
+            return Some(format!("DSPIC{}", String::from_utf8_lossy(name)));
+        }
+        i = s;
+    }
+    None
 }
 
 /// A note when the ELF names parts and `dev` is not one of them.

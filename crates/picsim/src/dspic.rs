@@ -846,7 +846,8 @@ impl Dspic {
             return (self.sfr_view(a & !1) >> (8 * (a & 1))) as u8;
         }
         if a >= 0x8000 {
-            return 0;
+            // the PSV window, as the CPU reads it with the DSRPAG in force (where XC-DSC keeps `const` data)
+            return if self.dsrpag & 0x200 != 0 { self.psv_byte(a as u16) } else { 0 };
         }
         self.mem[a]
     }
