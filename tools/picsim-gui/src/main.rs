@@ -17,8 +17,9 @@ use std::path::PathBuf;
 /// A step that runs over several frames so the window stays responsive; Pause cancels it.
 enum Job {
     Line(picsim::LineStep),
-    /// Run to a program address (Step over a call).
-    Until(u32),
+    /// Run to a program address (Step over a call). On a dsPIC, with W15 at the call: the address counts only back in
+    /// that frame, not when a deeper, recursive call returns to it (`MachineDs::run_over`).
+    Until(u32, Option<u16>),
 }
 
 /// A stopwatch on the simulated instruction-cycle counter: it measures simulated time, so it is exact however fast
@@ -235,12 +236,15 @@ impl App {
         self.load();
     }
 
+    /// Browse and Load stay enabled while a program runs or a step job is under way, so `load` must stop both before it
+    /// touches anything: keep the first statements below first (runs and jobs go on in `logic`, on this same thread,
+    /// so nothing runs between them and the new program).
     fn load(&mut self) {
         self.running = false;
+        self.job = None; // a step over from the previous program must not run on the new one
         self.sw.clear();
         self.sw_time.clear();
         self.terminal.clear();
-        self.job = None; // a step over from the previous program must not run on the new one
         self.last_stop = None;
         // The part the ELF was built for wins over the device box (the wrong part has the wrong SFRs and pins).
         let mut dev_note = String::new();
@@ -440,6 +444,7 @@ impl App {
 
     /// Loads a program for a dsPIC33 part: the hex, the symbols of the listing and map, the stimulus file and the ELF beside the hex.
     fn load_ds(&mut self, dev_note: String) {
+        let mut stim_fosc = None;
         let res = (|| -> Result<(MachineDs, String), String> {
             let dev = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).map_err(|e| e.to_string())?;
             let mut m = MachineDs::new(dev)?;
@@ -455,6 +460,8 @@ impl App {
                 let f = PathBuf::from(self.stim_path.trim());
                 let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
                 m.load_stimulus(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+                // the file's clock goes into the Fosc box, which is the override from then on
+                stim_fosc = picsim::stimulus::Stimulus::parse_for(&text, &m.dev).ok().and_then(|s| s.fosc_given.then_some(s.board.fosc_mhz));
             }
             let note = match picsim::debuginfo::elf_for(std::path::Path::new(self.hex_path.trim())) {
                 Some(e) => match m.load_elf(&e) {
@@ -488,7 +495,9 @@ impl App {
                 self.tab = if m.debug.vars.is_empty() { 0 } else { 4 };
                 self.msg = format!("loaded {} ({} symbols, {} variables){dev_note}{note}", self.hex_path, m.syms.len(), m.debug.vars.len());
                 self.labels = labels;
-                self.fosc_mhz = self.fosc_mhz.min(m.dev.fosc_max_mhz() as f32);
+                // the stimulus file's clock, else the firmware's (0): a value left from another program would replace
+                // this one's oscillator and PLL set-up
+                self.fosc_mhz = stim_fosc.map_or(0.0, |f| f as f32);
                 self.mds = Some(m);
             }
             Err(e) => {
@@ -496,6 +505,11 @@ impl App {
                 self.labels.clear();
             }
         }
+    }
+
+    /// Fosc clocks per instruction cycle of the loaded part: 2 on a dsPIC33 (Fcy = Fosc/2), 4 on the PIC16/PIC18.
+    fn clocks_per_cycle(&self) -> f64 {
+        if self.mds.is_some() { 2.0 } else { 4.0 }
     }
 
     /// Effective firmware or overridden clock of the loaded part.
@@ -512,13 +526,15 @@ impl App {
     }
 
     fn snapshot(&mut self) {
-        self.snap = self.m.as_ref().map(|m| m.cpu.m.mem.clone()).or_else(|| self.m16.as_ref().map(|m| m.cpu.mem.clone())).or_else(|| self.mds.as_ref().map(|m| m.cpu.mem.clone()));
+        // the Variables tab compares with this: memory as the CPU reads it (`peek`), as it shows the live values
+        self.snap = self.m.as_ref().map(|m| m.peek(0, m.cpu.m.mem.len())).or_else(|| self.m16.as_ref().map(|m| m.peek(0, m.cpu.mem.len()))).or_else(|| self.mds.as_ref().map(|m| m.peek(0, m.cpu.mem.len())));
         self.snap_frames = self.m.as_ref().map(|m| m.frames()).or_else(|| self.m16.as_ref().map(|m| m.frames())).or_else(|| self.mds.as_ref().map(|m| m.frames())).unwrap_or_default();
         if let Some(m) = &self.m {
             self.view_snap = Some((0..m.cpu.m.size).map(|a| m.cpu.peek(a)).collect());
             self.pin_snap = m.cpu.p.pin_overview(&m.cpu.m, m.cpu.cycles).iter().map(|p| (p.pin, p.high)).collect();
         } else if let Some(m) = &self.mds {
-            self.view_snap = Some(m.cpu.mem.clone());
+            // as the views read it: the CPU registers and computed SFRs are not in `mem`
+            self.view_snap = Some((0..m.cpu.mem.len() as u32).map(|a| m.cpu.peek(a)).collect());
         } else if let Some(m) = &self.m16 {
             self.view_snap = Some((0..m.cpu.implemented.len() as u32).map(|a| m.cpu.peek(a)).collect());
             self.pin_snap = m.cpu.pin_overview().iter().map(|p| (p.pin, p.high)).collect();
@@ -589,11 +605,17 @@ impl eframe::App for App {
                 while let Some(j) = keep.as_ref() {
                     let finished: Option<Option<Stop>> = match j {
                         Job::Line(s) => m.line_step(s, 20_000),
-                        Job::Until(t) => match m.run(Some(*t), 20_000) {
-                            Stop::Cycles => None,
-                            Stop::Halt => Some(None),
-                            s => Some(Some(s)),
-                        },
+                        Job::Until(t, sp) => {
+                            let stop = match *sp {
+                                Some(sp) => m.run_over(*t, sp, 20_000),
+                                None => m.run(Some(*t), 20_000),
+                            };
+                            match stop {
+                                Stop::Cycles => None,
+                                Stop::Halt => Some(None),
+                                s => Some(Some(s)),
+                            }
+                        }
                     };
                     if let Some(r) = finished {
                         self.last_stop = r;
@@ -607,7 +629,7 @@ impl eframe::App for App {
                     // None: not finished. Some(None): arrived. Some(Some(stop)): a breakpoint or the halt came first.
                     let finished: Option<Option<Stop>> = match j {
                         Job::Line(s) => m.line_step(s, 20_000),
-                        Job::Until(t) => match m.run(Some(*t), 20_000) {
+                        Job::Until(t, _) => match m.run(Some(*t), 20_000) {
                             Stop::Cycles => None,
                             Stop::Halt => Some(None), // the target address
                             s => Some(Some(s)),
@@ -625,7 +647,7 @@ impl eframe::App for App {
                     // None: not finished. Some(None): arrived. Some(Some(stop)): a breakpoint or the halt came first.
                     let finished: Option<Option<Stop>> = match j {
                         Job::Line(s) => m.line_step(s, 20_000),
-                        Job::Until(t) => match m.run(Some(*t), 20_000) {
+                        Job::Until(t, _) => match m.run(Some(*t), 20_000) {
                             Stop::Cycles => None,
                             Stop::Halt => Some(None), // the target address
                             s => Some(Some(s)),
@@ -649,9 +671,10 @@ impl eframe::App for App {
         if self.running {
             // A changed speed or Fosc re-bases the clock (it would otherwise jump); the Run button does the same.
             let ratio = picsim::pace::SPEEDS[self.speed_idx].1;
-            if ratio != self.pace.ratio || self.effective_fosc_mhz() != self.pace.fosc_mhz {
+            if ratio != self.pace.ratio || self.effective_fosc_mhz() != self.pace.fosc_mhz || self.clocks_per_cycle() != self.pace.clocks_per_cycle {
                 self.pace.ratio = ratio;
                 self.pace.fosc_mhz = self.effective_fosc_mhz();
+                self.pace.clocks_per_cycle = self.clocks_per_cycle();
                 let c = self.cycles();
                 self.pace.restart(c);
             }
@@ -743,6 +766,7 @@ impl eframe::App for App {
                     self.rate = (std::time::Instant::now(), self.cycles(), 0.0);
                     self.pace.ratio = picsim::pace::SPEEDS[self.speed_idx].1;
                     self.pace.fosc_mhz = self.effective_fosc_mhz();
+                    self.pace.clocks_per_cycle = self.clocks_per_cycle();
                     let c = self.cycles();
                     self.pace.restart(c);
                     self.running = true;
@@ -775,7 +799,7 @@ impl eframe::App for App {
                             _ => None,
                         };
                         match next {
-                            Some(t) => self.job = Some(Job::Until(t)),
+                            Some(t) => self.job = Some(Job::Until(t, Some(m.cpu.w[15]))),
                             None => self.last_stop = m.step(),
                         }
                     }
@@ -783,7 +807,7 @@ impl eframe::App for App {
                         // CALL and CALLW step over (one word each); everything else is one step.
                         let w = m.cpu.fetch(m.cpu.pc);
                         if w >> 11 == 4 || w == 0x000A {
-                            self.job = Some(Job::Until((m.cpu.pc + 1) % (m.cpu.prog.len() as u32 / 2)));
+                            self.job = Some(Job::Until((m.cpu.pc + 1) % (m.cpu.prog.len() as u32 / 2), None));
                         } else {
                             self.last_stop = m.step();
                         }
@@ -797,7 +821,7 @@ impl eframe::App for App {
                             _ => None,
                         };
                         match next {
-                            Some(t) => self.job = Some(Job::Until(t)),
+                            Some(t) => self.job = Some(Job::Until(t, None)),
                             None => {
                                 self.last_stop = m.step();
                             }
@@ -859,7 +883,7 @@ impl eframe::App for App {
                     self.rate = (std::time::Instant::now(), cycles, cycles.saturating_sub(self.rate.1) as f64 / dt);
                 }
             }
-            let real = self.effective_fosc_mhz() * 1e6 / 4.0;
+            let real = self.effective_fosc_mhz() * 1e6 / self.clocks_per_cycle();
             ui.label(match (&self.last_stop, self.running) {
                 (_, true) => format!("running at {:.1}% of real time ({:.2} Mcycles/s); a wait on a UART or timer flag shows as one line for a long time", 100.0 * self.rate.2 / real, self.rate.2 / 1e6),
                 _ if self.job.is_some() => "stepping... (Pause cancels)".to_string(),
@@ -1034,7 +1058,7 @@ impl eframe::App for App {
                         self.board_cfg = m.cpu.p.board.fresh();
                     }
                 }
-                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.cpu.m.mem, &m.cpu.prog, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
+                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.peek(0, m.cpu.m.mem.len()), &m.cpu.prog, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
                 6 => {
                     let pins = m.cpu.p.pins(&m.cpu.m);
                     let idle = !self.running && self.job.is_none();
@@ -1315,8 +1339,13 @@ impl App {
     fn ui_ds(&mut self, ui: &mut egui::Ui) {
         let Some(m) = self.mds.as_mut() else { return };
         let pc = m.cpu.pc;
-        if self.fosc_mhz > 0.0 {
-            m.cpu.p.set_fosc_override(f64::from(self.fosc_mhz));
+        // the Fosc box is the override: 0 goes back to the firmware's clock
+        let want = (self.fosc_mhz > 0.0).then(|| f64::from(self.fosc_mhz));
+        if m.cpu.p.fosc_override != want {
+            match want {
+                Some(f) => m.cpu.p.set_fosc_override(f),
+                None => m.cpu.p.clear_fosc_override(),
+            }
         }
         egui::Panel::left("regs").default_size(260.0).show(ui, |ui| {
             ui.heading("CPU");
@@ -1398,7 +1427,7 @@ impl App {
                         }
                     });
                 }
-                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.cpu.mem, &m.cpu.prog_b, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
+                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.peek(0, m.cpu.mem.len()), &m.cpu.prog_b, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
                 5 => {
                     let ports: Vec<u8> = (1..=3).filter(|&n| m.cpu.p.has_uart[usize::from(n) - 1]).collect();
                     if let Some((port, stream)) = self.terminal.ui(ui, &m.cpu.p.tx, &ports, m.cpu.cycles) {
@@ -1603,7 +1632,7 @@ impl App {
                         self.board_cfg = m.cpu.board.fresh();
                     }
                 }
-                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.cpu.mem, &m.cpu.prog, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
+                4 => variables_ui(ui, &m.debug, pc, &m.frames(), &m.peek(0, m.cpu.mem.len()), &m.cpu.prog, self.snap.as_ref().map(|s| (s, self.snap_frames.as_slice()))),
                 6 => {
                     let pins = m.cpu.pins();
                     let idle = !self.running && self.job.is_none();

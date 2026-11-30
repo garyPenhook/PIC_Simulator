@@ -55,6 +55,11 @@ impl Target {
     fn peek(&self, addr: u32, len: usize) -> Vec<u8> {
         target!(self, m, m.peek(addr, len))
     }
+    /// The whole data memory as the CPU reads it (`peek`: computed SFRs such as `PORTx` or a dsPIC UART status), for
+    /// showing variables; the raw `mem` array holds the stored bytes only.
+    fn view(&self) -> Vec<u8> {
+        self.peek(0, self.mem().len())
+    }
     fn debugger(&mut self) -> &mut picsim::debugger::Debugger {
         target!(self, m, &mut m.debugger)
     }
@@ -503,7 +508,8 @@ impl Adapter {
                 }
                 let (d, frames) = (t.debug(), t.frames());
                 let f = frames.get(frame as usize - 1);
-                let mem = d.data_view(t.mem());
+                let view = t.view();
+                let mem = d.data_view(&view);
                 let rom = d.rom_image(t.prog());
                 let variables: Vec<Value> = d.vars.iter().filter(|v| if reference % 2 == 1 { v.scope.is_none() } else { v.scope.is_some() && v.scope == f.and_then(|f| f.func) }).map(|v| {
                     json!({"name":d.var_label(v), "value":v.show_framed(&mem, &rom, d, f.and_then(|f| f.base)), "type":v.ty, "variablesReference":0})
@@ -519,7 +525,7 @@ impl Adapter {
                 let t = self.target.as_mut().ok_or("launch a program first")?;
                 t.write_bytes(&places, &new);
                 let d = t.debug();
-                Ok(json!({"value":v.show_framed(&d.data_view(t.mem()), &d.rom_image(t.prog()), d, base), "type":v.ty, "variablesReference":0}))
+                Ok(json!({"value":v.show_framed(&d.data_view(&t.view()), &d.rom_image(t.prog()), d, base), "type":v.ty, "variablesReference":0}))
             }
             "dataBreakpointInfo" => {
                 let t = self.stopped()?;
@@ -601,7 +607,7 @@ impl Adapter {
                     .or_else(|| d.global(expr, f.and_then(|f| f.func).map(|i| d.funcs[i].low)))
                     .ok_or("unknown variable (expressions are names, pc or cycles)")?;
                 Ok(
-                    json!({"result":v.show_framed(&d.data_view(t.mem()), &d.rom_image(t.prog()), d, f.and_then(|f| f.base)), "type":v.ty,"variablesReference":0}),
+                    json!({"result":v.show_framed(&d.data_view(&t.view()), &d.rom_image(t.prog()), d, f.and_then(|f| f.base)), "type":v.ty,"variablesReference":0}),
                 )
             }
             "loadedSources" => {

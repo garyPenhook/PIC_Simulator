@@ -2,11 +2,12 @@
 //! PLL (DS70005399D section 9), `RCON` and the watchdog timer. Sources: Registers 9-1 to 9-5 and Equations 9-1, 9-2.
 
 use crate::dspic::*;
+use crate::dspic_exc::RCON;
 
-const OSCCON: usize = 0xF84;
-const CLKDIV: usize = 0xF86;
-const PLLFBD: usize = 0xF88;
-const PLLDIV: usize = 0xF8A;
+pub(crate) const OSCCON: usize = 0xF84;
+pub(crate) const CLKDIV: usize = 0xF86;
+pub(crate) const PLLFBD: usize = 0xF88;
+pub(crate) const PLLDIV: usize = 0xF8A;
 
 /// Instruction cycles a clock switch takes before COSC follows NOSC.
 const SWITCH_CYCLES: u64 = 64;
@@ -16,9 +17,8 @@ pub struct Clock {
     /// 0 idle, 1 saw the first key byte, 2 armed (the next write goes through): high and low byte of OSCCON
     pub hi: u8,
     pub lo: u8,
+    /// the cycle a clock switch started by OSWEN completes at
     pub switch_at: Option<u64>,
-    /// the oscillator's own frequency in MHz when it is a crystal or an external clock (not modelled: 8)
-    pub wdt_run: bool,
 }
 
 impl Dspic {
@@ -127,20 +127,20 @@ impl Dspic {
 
     /// A Reset that keeps program and RAM: the cause bits in RCON are set as given.
     pub fn reset_with(&mut self, rcon_bits: u16) {
-        let keep = self.rd(0xF80) & !0x0003;
+        let keep = self.rd(RCON) & !0x0003;
         self.apply_por();
         // RCON: the flags accumulate across resets; POR/BOR clear only on a power-on
-        let v = (self.rd(0xF80) & !0xC0DF) | (keep & 0xC0DF) | rcon_bits;
-        self.wr(0xF80, v);
+        let v = (self.rd(RCON) & !0xC0DF) | (keep & 0xC0DF) | rcon_bits;
+        self.wr(RCON, v);
     }
 
-    fn wdt_enabled(&self) -> bool {
-        self.config_field("FWDTEN") == 1 || self.rd(self.p.a.wdtconl) & 0x8000 != 0
+    pub(crate) fn wdt_enabled(&self) -> bool {
+        self.config_field("FWDTEN") == 1 || (self.p.a.wdtconl != 0 && self.rd(self.p.a.wdtconl) & 0x8000 != 0)
     }
 
     /// Watchdog period in instruction cycles: the LPRC (32 kHz) divided by 32 gives 1 ms steps; running 2^RWDTPS ms,
     /// asleep 2^SLPDIV ms [DS70005250 3.1, Table 3-1; DS70005399D Register 28-19].
-    fn wdt_period_cycles(&self) -> u64 {
+    pub(crate) fn wdt_period_cycles(&self) -> u64 {
         let ms = if self.sleeping.is_some() {
             let ps = if self.config_field("FWDTEN") == 1 { self.config_field("SWDTPS") } else { u32::from((self.rd(self.p.a.wdtconl) >> 1) & 0x1F) };
             1u64 << ps.min(31)
@@ -159,8 +159,7 @@ impl Dspic {
         let period = self.wdt_period_cycles().max(1);
         if self.p.wdt_count >= period {
             self.p.wdt_count = 0;
-            let rcon = 0xF80;
-            self.mem[rcon] |= 0x10; // WDTO
+            self.mem[RCON] |= 0x10; // WDTO
             if self.sleeping.is_some() {
                 self.p.wdt_woke = true;
             } else {

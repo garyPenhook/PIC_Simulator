@@ -476,7 +476,7 @@ fn decode_movd(w: u32) -> Option<Decoded> {
         if w & 0x7800 != 0 || w & 0x80 != 0 {
             return None;
         }
-        let s = Ea::from_mode((w >> 4) & 7, w as u32 & 15, 0).filter(|e| !matches!(e, Ea::RegOff(..)))?;
+        let s = Ea::from_mode((w >> 4) & 7, w & 15, 0).filter(|e| !matches!(e, Ea::RegOff(..)))?;
         if s.is_direct() && r & 1 != 0 {
             return None;
         }
@@ -1239,7 +1239,7 @@ pub fn format(inst: &Inst, pc: u32, rel: bool) -> String {
         MulF { b, f } => format!("mul{} 0x{f:X}", sfx(b)),
         Tbl { write, high, b, s, d } => {
             let n = format!("tbl{}{}{}", if write { "wt" } else { "rd" }, if high { "h" } else { "l" }, sfx(b));
-            if write { format!("{n} {},{}", ea(s), ea(d)) } else { format!("{n} {},{}", ea(s), ea(d)) }
+            format!("{n} {},{}", ea(s), ea(d))
         }
         Bit { op, f, bit } => format!("{}.b 0x{f:X},#{bit}", bit_name(op)),
         BitW { op, b, s, bit, z } => {

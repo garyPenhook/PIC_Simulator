@@ -5,16 +5,16 @@
 
 use crate::dspic::*;
 
-const ADCON1L: usize = 0xB00;
-const ADCON2H: usize = 0xB06;
-const ADCON3L: usize = 0xB08;
-const ADCON3H: usize = 0xB0A;
-const ADIEL: usize = 0xB20;
-const ADIEH: usize = 0xB22;
-const ADSTATL: usize = 0xB30;
-const ADSTATH: usize = 0xB32;
-const ADCON5L: usize = 0xC00;
-const ADCBUF0: usize = 0xC0C;
+pub(crate) const ADCON1L: usize = 0xB00;
+pub(crate) const ADCON2H: usize = 0xB06;
+pub(crate) const ADCON3L: usize = 0xB08;
+pub(crate) const ADCON3H: usize = 0xB0A;
+pub(crate) const ADIEL: usize = 0xB20;
+pub(crate) const ADIEH: usize = 0xB22;
+pub(crate) const ADSTATL: usize = 0xB30;
+pub(crate) const ADSTATH: usize = 0xB32;
+pub(crate) const ADCON5L: usize = 0xC00;
+pub(crate) const ADCBUF0: usize = 0xC0C;
 const CHANNELS: usize = 18;
 /// the channel interrupt request of AN0; ANn is `ADCAN0_IRQ + n`
 const ADCAN0_IRQ: usize = 91;
@@ -50,13 +50,23 @@ impl Dspic {
         }) & 0xFFF
     }
 
-    pub(crate) fn adc_read(&mut self, a: usize) -> Option<u16> {
+    /// The value an ADC register reads when it is computed (`ADCON5L`), without side effects; `None` is plain storage.
+    pub(crate) fn adc_view(&self, a: usize) -> Option<u16> {
         match a {
             ADCON5L => {
                 let v = self.a16(a);
                 let on = self.a16(ADCON1L) & 0x8000 != 0 && v & 0x80 != 0;
                 Some((v & !0x8000) | if on { 0x8000 } else { 0 })
             }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn adc_read(&mut self, a: usize) -> Option<u16> {
+        if let Some(v) = self.adc_view(a) {
+            return Some(v);
+        }
+        match a {
             ADCON3L => Some(self.a16(a)),
             x if (ADCBUF0..ADCBUF0 + 2 * CHANNELS).contains(&x) => {
                 let n = (x - ADCBUF0) / 2;

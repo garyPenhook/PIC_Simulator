@@ -4,13 +4,14 @@
 Usage: dspic_try.py 'mov #0xF0,w0; mov #0x20,w1; add w0,w1,w2'   (statements separated by ';'; labels as `lab:`)
 The snippet runs between the labels `start` and `end` (cycles are the stopwatch between them); W15 starts at 0x2900.
 """
-import os, re, subprocess, sys, tempfile
+import atexit, os, re, shutil, subprocess, sys, tempfile
 xc = "/opt/microchip/xc-dsc/v4.00/bin/xc-dsc-gcc"
 dfp = os.path.expanduser("~/.mchp_packs/Microchip/dsPIC33CK-MC_DFP/1.11.412/xc16")
 mdb = "/opt/microchip/mplabx/v6.35/mplab_platform/bin/mdb.sh"
 root = os.path.dirname(os.path.abspath(__file__)) + "/.."
 body = "\n".join(" " + s.strip() if not s.strip().endswith(":") else s.strip() for s in " ".join(sys.argv[1:]).split(";") if s.strip())
 tmp = tempfile.mkdtemp(prefix="dstry-")
+atexit.register(shutil.rmtree, tmp, ignore_errors=True)
 src = f".global __reset\n.global start\n.global end\n.global done\n.text\n__reset:\n mov #0x2900,w15\nstart:\n{body}\nend:\n nop\ndone: bra done\n"
 open(tmp + "/p.s", "w").write(src)
 gld = dfp + "/support/dsPIC33C/gld/p33CK64MC105.gld"
@@ -20,7 +21,9 @@ if r.returncode:
 subprocess.run([os.path.dirname(xc) + "/xc-dsc-bin2hex", "-a", "-mdfp=" + dfp, tmp + "/p.elf"], capture_output=True, check=True)
 mp = open(tmp + "/p.map").read()
 sym = {m.group(2): int(m.group(1), 16) for m in re.finditer(r"^\s+0x([0-9a-f]+)\s+(start|end|done)\s*$", mp, re.M)}
-subprocess.run(["cargo", "build", "-q", "-p", "picsim", "--example", "dspic_run"], cwd=root, capture_output=True)
+b = subprocess.run(["cargo", "build", "-q", "-p", "picsim", "--example", "dspic_run"], cwd=root, capture_output=True, text=True)
+if b.returncode:
+    print(b.stderr); sys.exit(1)
 mine = subprocess.run([root + "/target/debug/examples/dspic_run", tmp + "/p.hex", root + "/devices/DSPIC33CK64MC105.toml", "--stops", f"{sym['start']:X},{sym['end']:X}", "--until", f"{sym['done']:X}", "--dump", "0:96"], capture_output=True, text=True).stdout
 open(tmp + "/m.mdb", "w").write(f"device dsPIC33CK64MC105\nhwtool sim\nprogram {tmp}/p.elf\nbreak *0x{sym['start']:X}\nrun\nwait 20000\ndelete\nbreak *0x{sym['end']:X}\nrun\nwait 20000\nstopwatch\ndelete\nbreak *0x{sym['done']:X}\nrun\nwait 20000\nx /96xb 0x0\nquit\n")
 mo = subprocess.run([mdb, tmp + "/m.mdb"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout

@@ -608,7 +608,7 @@ bytes = "Hello"
 bit = "104.167us"
 ```
 
-Times convert once when the file loads, using one instruction cycle = four oscillator clocks, rounded up to the next whole cycle. Firmware oscillator changes and the GUI/CLI clock setting do not retime these entries. Values must be non-negative, finite, and at most 2^32 cycles after conversion. Bare integers keep their existing meaning.
+Times convert once when the file loads, using one instruction cycle = four oscillator clocks (two on a dsPIC33, where Fcy = Fosc/2), rounded up to the next whole cycle. Firmware oscillator changes and the GUI/CLI clock setting do not retime these entries. Values must be non-negative, finite, and at most 2^32 cycles after conversion. Bare integers keep their existing meaning.
 
 ## Pins: `[[pin]]` and `[[port]]`
 
@@ -617,14 +617,14 @@ Drive the level of input pins.
 ```toml
 [[pin]]            # one pin
 port = "B"         # letter A..H
-bit = 5            # 0..7
+bit = 5            # 0..7 (0..15 on a dsPIC33)
 level = 1          # 0 or 1 (or true/false)
 at = 0
 
 [[port]]           # several pins at once
 port = "B"
 value = 0x21       # levels of the pins in mask
-mask = 0xFF        # default 0xFF
+mask = 0xFF        # default 0xFF (0xFFFF on a dsPIC33: every pin the port has)
 at = 20000
 ```
 
@@ -822,7 +822,7 @@ The pin is high until driven.
 ## Clock for the display: `fosc_mhz`
 
 ```toml
-fosc_mhz = 64     # the PIC clock: 0 < MHz ≤ 32 on a PIC16, ≤ 64 on a PIC18
+fosc_mhz = 64     # the PIC clock: 0 < MHz ≤ 32 on a PIC16, ≤ 64 on a PIC18, ≤ 200 on a dsPIC33
 ```
 
 An optional top-level key. It gives the clock used for the **OLED's scrolling** time (the OLED's own timing is in real time, the program's in cycles), the watchdog period and the timers' LFINTOSC/SOSC clocks. It applies with or without `[[led]]` and `[[oled]]` entries. Default: derive the nominal frequency from firmware oscillator settings (`RSTOSC`, `OSCFRQ`, clock source and divider; K22 `FOSC`, `OSCCON.IRCF`, `SCS` and `OSCTUNE.PLLEN`). Explicit positive values override firmware; zero restores automatic timing. External or reserved selections whose frequency cannot be derived use the family maximum (32 MHz PIC16, 64 MHz PIC18) and add a note. A value above the part's maximum is refused.

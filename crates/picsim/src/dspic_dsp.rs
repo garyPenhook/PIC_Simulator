@@ -5,10 +5,15 @@
 
 use crate::dspic::*;
 use crate::dspic_isa::*;
+use crate::dspic_exc::INTCON1;
 
-fn sext40(v: i64) -> i64 {
+/// Sign-extends a 40-bit accumulator value held in an `i64`.
+pub(crate) fn sext40(v: i64) -> i64 {
     (v << 24) >> 24
 }
+
+/// The values a 32-bit signed accumulator part can hold: outside it the accumulator has overflowed into its guard bits.
+const I32_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 31)..=(1i64 << 31) - 1;
 
 impl Dspic {
     fn accn(&self, a: Acc) -> i64 {
@@ -21,7 +26,7 @@ impl Dspic {
         let (sat_bit, o_flag, s_flag) = if a { (CC_SATB, OB, SB) } else { (CC_SATA, OA, SA) };
         let v40 = sext40(v);
         let wide = v != v40; // beyond 40 bits: the sign is destroyed
-        let over32 = v40 < -(1i64 << 31) || v40 > (1i64 << 31) - 1;
+        let over32 = !I32_RANGE.contains(&v40);
         if self.corcon & sat_bit != 0 {
             if self.corcon & CC_ACCSAT != 0 {
                 // 9.31 saturation: only a 40-bit overflow saturates; guard-bit use is an overflow (OA)
@@ -53,16 +58,11 @@ impl Dspic {
                 self.sr |= s_flag;
             }
         }
-        self.sr_acc_flags();
         self.acc_traps(a, over32, wide);
     }
 
-    fn sr_acc_flags(&mut self) {
-        // OAB / SAB are derived when SR is read
-    }
-
     fn acc_traps(&mut self, a: Acc, over32: bool, wide: bool) {
-        let intcon1 = u16::from(self.mem[0x8C0]) | u16::from(self.mem[0x8C1]) << 8;
+        let intcon1 = u16::from(self.mem[INTCON1]) | u16::from(self.mem[INTCON1 + 1]) << 8;
         let (ovte, ovflag, covflag) = if a { (0x0200u16, 0x2000u16, 0x0800u16) } else { (0x0400u16, 0x4000u16, 0x1000u16) };
         let mut trap = false;
         let mut v = intcon1;
@@ -77,8 +77,8 @@ impl Dspic {
         }
         if trap {
             v |= 0x10; // MATHERR
-            self.mem[0x8C0] = v as u8;
-            self.mem[0x8C1] = (v >> 8) as u8;
+            self.mem[INTCON1] = v as u8;
+            self.mem[INTCON1 + 1] = (v >> 8) as u8;
             self.trap_pending = Some(Trap::Math);
         }
     }
@@ -199,16 +199,17 @@ impl Dspic {
                         self.acc_store(acc, r);
                     }
                     MacOp::Ed | MacOp::Edac => {
-                        // the prefetched words go to no register but their difference goes to Wxd; the product is
-                        // the square of the difference of the two prefetched words
+                        // Wm*Wm goes to the accumulator; the prefetched words go to no register but their
+                        // difference goes to Wxd (DS70000157G, ED/EDAC). The square uses Wm as it was before this
+                        // instruction, since Wxd may be Wm. Only OA/OB/OAB/SA/SB/SAB are affected (MDB also sets
+                        // C and DC from the subtraction; the manual says they are not).
                         let (xp, yp) = (x.unwrap(), y.unwrap());
+                        let p = self.mac_product(m);
                         let xa = self.prefetch_addr(xp);
                         let ya = self.prefetch_addr(yp);
                         let xv = self.rd16(xa);
                         let yv = self.rd16(ya);
                         let diff = xv.wrapping_sub(yv);
-                        let d = i64::from(diff as i16);
-                        let p = if self.corcon & CC_IF != 0 { d * d } else { (d * d) << 1 };
                         let cur = self.accn(acc);
                         let r = if op == MacOp::Edac { cur + p } else { p };
                         self.w[xp.dst as usize] = diff;
@@ -305,9 +306,9 @@ impl Dspic {
     fn sftac(&mut self, acc: Acc, k: i32) {
         if !(-16..=16).contains(&k) {
             // SFTACERR: the shift is not done
-            let v = u16::from(self.mem[0x8C0]) | u16::from(self.mem[0x8C1]) << 8 | 0x90;
-            self.mem[0x8C0] = v as u8;
-            self.mem[0x8C1] = (v >> 8) as u8;
+            let v = u16::from(self.mem[INTCON1]) | u16::from(self.mem[INTCON1 + 1]) << 8 | 0x90;
+            self.mem[INTCON1] = v as u8;
+            self.mem[INTCON1 + 1] = (v >> 8) as u8;
             self.trap_pending = Some(Trap::Math);
             return;
         }
@@ -321,14 +322,10 @@ impl Dspic {
             return; // MINZ executes as a NOP when Z is clear
         }
         let (t, l) = (self.accn(acc), self.accn(!acc));
-        let (limited, diff) = match kind {
-            0 => (t - l > 0, t - l),
-            _ => (t - l < 0, t - l),
-        };
+        let limited = if kind == 0 { t > l } else { t < l };
         if limited {
             self.acc[acc as usize] = l;
             self.set_nz(false, false, kind != 0);
-            let _ = diff;
         } else {
             self.set_nz(true, false, false);
         }
@@ -353,13 +350,13 @@ impl Dspic {
     fn norm(&mut self, acc: Acc, d: Ea) {
         let a = self.accn(acc);
         // number of left shifts that keep the value within the 1.31 range, or right shifts that remove an overflow
-        let over = a < -(1i64 << 31) || a > (1i64 << 31) - 1;
+        let over = !I32_RANGE.contains(&a);
         let result: Option<i32>;
         if over {
             // right shifts needed until it fits in 32 bits
             let mut n = 0;
             let mut v = a;
-            while (v < -(1i64 << 31) || v > (1i64 << 31) - 1) && n < 8 {
+            while !I32_RANGE.contains(&v) && n < 8 {
                 v >>= 1;
                 n += 1;
             }
@@ -379,7 +376,7 @@ impl Dspic {
                 result = None;
             } else {
                 self.acc[acc as usize] = sext40(v);
-                result = Some(-(n as i32));
+                result = Some(-n);
             }
         }
         match result {
@@ -393,10 +390,5 @@ impl Dspic {
             }
         }
         self.sr &= !(if acc { OB } else { OA });
-    }
-
-    pub(crate) fn acc_flags_after(&mut self, acc: Acc, _flag: bool) {
-        // MUL.xx to an accumulator: the 32-bit product is stored; OA/SA are not changed
-        let _ = acc;
     }
 }

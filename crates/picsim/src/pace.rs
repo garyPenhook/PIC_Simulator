@@ -1,5 +1,6 @@
 //! Run-speed control: how many instruction cycles the simulated part may run by now, so a program can run at real time or at a
-//! fraction of it. One instruction cycle is 4 Fosc clocks, so real time is `fosc_mhz * 1e6 / 4` cycles per second.
+//! fraction of it. One instruction cycle is `clocks_per_cycle` Fosc clocks (4 on the PIC16/PIC18, 2 on the dsPIC33), so
+//! real time is `fosc_mhz * 1e6 / clocks_per_cycle` cycles per second.
 
 use std::time::{Duration, Instant};
 
@@ -33,13 +34,15 @@ pub struct Pace {
     /// Fraction of real time; 0 = no limit.
     pub ratio: f64,
     pub fosc_mhz: f64,
+    /// Fosc clocks per instruction cycle: 4 (PIC16/PIC18, the default) or 2 (dsPIC33).
+    pub clocks_per_cycle: f64,
     t0: Instant,
     c0: u64,
 }
 
 impl Pace {
     pub fn new(ratio: f64, fosc_mhz: f64) -> Pace {
-        Pace { ratio, fosc_mhz, t0: Instant::now(), c0: 0 }
+        Pace { ratio, fosc_mhz, clocks_per_cycle: 4.0, t0: Instant::now(), c0: 0 }
     }
 
     /// True when there is no limit.
@@ -49,7 +52,7 @@ impl Pace {
 
     /// Simulated instruction cycles per second of real time at this speed.
     pub fn cycles_per_sec(&self) -> f64 {
-        self.fosc_mhz * 1e6 / 4.0 * self.ratio
+        self.fosc_mhz * 1e6 / self.clocks_per_cycle * self.ratio
     }
 
     /// Starts timing from now, with the part at `cycles` (call when Run starts or the speed changes).
@@ -95,6 +98,13 @@ mod tests {
         let p = Pace::new(1.0, 64.0);
         assert_eq!(p.cycles_per_sec(), 16e6);
         assert_eq!(Pace::new(0.1, 4.0).cycles_per_sec(), 100_000.0);
+    }
+
+    #[test]
+    fn real_time_on_a_dspic_is_half_of_fosc() {
+        let mut p = Pace::new(1.0, 100.0);
+        p.clocks_per_cycle = 2.0;
+        assert_eq!(p.cycles_per_sec(), 50e6);
     }
 
     #[test]

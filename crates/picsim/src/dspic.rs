@@ -8,6 +8,7 @@
 //! space is 16 bits of byte addresses.
 
 use crate::dspic_isa::*;
+use crate::dspic_exc::INTCON1;
 use crate::dspic_periph::Periph;
 use devdesc::Device;
 use std::collections::BTreeSet;
@@ -36,6 +37,9 @@ pub const CC_ACCSAT: u16 = 0x10;
 pub const CC_SATDW: u16 = 0x20;
 pub const CC_SATB: u16 = 0x40;
 pub const CC_SATA: u16 = 0x80;
+
+/// The lowest Stack Pointer that is not an underflow (DS70005158C section 5.4).
+const STACK_FLOOR: u16 = 0x1000;
 
 /// Addresses of the CPU registers in the SFR space.
 pub mod reg {
@@ -71,6 +75,39 @@ pub mod reg {
     pub const CTXTSTAT: usize = 0x5A;
     /// first address that is not a CPU register
     pub const CPU_END: usize = 0x5C;
+}
+
+/// The SFR addresses the core and the peripheral models use as constants (those of the dsPIC33CK64MC105,
+/// DS70005399D). A device file that puts one of them elsewhere is refused rather than simulated wrongly; a register the
+/// part does not have is not an error (its model then has nothing to drive).
+fn check_map(dev: &Device) -> Result<(), String> {
+    use crate::dspic_exc::*;
+    use crate::dspic_adc as adc;
+    use crate::dspic_clock as clk;
+    let fixed: [(&str, usize); 54] = [
+        ("SPLIM", reg::SPLIM), ("ACCAL", reg::ACCAL), ("ACCAH", reg::ACCAH), ("ACCAU", reg::ACCAU), ("ACCBL", reg::ACCBL),
+        ("ACCBH", reg::ACCBH), ("ACCBU", reg::ACCBU), ("PCL", reg::PCL), ("PCH", reg::PCH), ("DSRPAG", reg::DSRPAG),
+        ("DSWPAG", reg::DSWPAG), ("RCOUNT", reg::RCOUNT), ("DCOUNT", reg::DCOUNT), ("DOSTARTL", reg::DOSTARTL),
+        ("DOSTARTH", reg::DOSTARTH), ("DOENDL", reg::DOENDL), ("DOENDH", reg::DOENDH), ("SR", reg::SR), ("CORCON", reg::CORCON),
+        ("MODCON", reg::MODCON), ("XMODSRT", reg::XMODSRT), ("XMODEND", reg::XMODEND), ("YMODSRT", reg::YMODSRT),
+        ("YMODEND", reg::YMODEND), ("XBREV", reg::XBREV), ("DISICNT", reg::DISICNT), ("TBLPAG", reg::TBLPAG), ("YPAG", reg::YPAG),
+        ("MSTRPR", reg::MSTRPR), ("CTXTSTAT", reg::CTXTSTAT),
+        ("IFS0", IFS_BASE), ("IEC0", IEC_BASE), ("IPC0", IPC_BASE), ("INTCON1", INTCON1), ("INTCON2", INTCON2),
+        ("INTCON3", INTCON3), ("INTTREG", INTTREG), ("RCON", RCON),
+        ("OSCCON", clk::OSCCON), ("CLKDIV", clk::CLKDIV), ("PLLFBD", clk::PLLFBD), ("PLLDIV", clk::PLLDIV),
+        ("ADCON1L", adc::ADCON1L), ("ADCON2H", adc::ADCON2H), ("ADCON3L", adc::ADCON3L), ("ADCON3H", adc::ADCON3H),
+        ("ADIEL", adc::ADIEL), ("ADIEH", adc::ADIEH), ("ADSTATL", adc::ADSTATL), ("ADSTATH", adc::ADSTATH),
+        ("ADCON5L", adc::ADCON5L), ("ADCBUF0", adc::ADCBUF0), ("IFS11", IFS_BASE + 2 * (IRQ_MAX / 16 - 1)), ("IPC47", IPC_BASE + 2 * (IRQ_MAX / 4 - 1)),
+    ];
+    let uarts = crate::dspic_uart::UARTS.iter().enumerate().map(|(n, (b, _))| (format!("U{}MODE", n + 1), *b));
+    for (name, want) in fixed.iter().map(|(n, a)| (n.to_string(), *a)).chain(uarts) {
+        if let Some(s) = dev.find_sfr(&name)
+            && s.addr as usize != want
+        {
+            return Err(format!("{}: {name} is at 0x{:X} in the device file; the dsPIC33 model has it at 0x{want:X}", dev.device.name, s.addr));
+        }
+    }
+    Ok(())
 }
 
 /// A trap, with its vector number as `INTTREG` shows it and its IVT address.
@@ -115,14 +152,36 @@ pub enum Event {
     Reset,
 }
 
+/// A CPU register context as it is kept while another one is active: W0-W14 (W15 is shared), the accumulators, the
+/// DSP control bits of CORCON and the accumulator status bits of SR (DS70005158C sections 4.2 and 4.2.2).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RegCtx {
+    pub w: [u16; 16],
+    pub acc: [i64; 2],
+    /// CORCON bits of the context (`CTX_CORCON`)
+    pub corcon: u16,
+    /// SR bits of the context (`CTX_SR`)
+    pub sr: u16,
+}
+
+/// CORCON bits each context has its own copy of: US[1:0], SATA, SATB, SATDW, ACCSAT, RND, IF.
+pub const CTX_CORCON: u16 = 0x3000 | CC_SATA | CC_SATB | CC_SATDW | CC_ACCSAT | CC_RND | CC_IF;
+/// SR bits each context has its own copy of: OA, OB, SA, SB (OAB and SAB follow from them).
+pub const CTX_SR: u16 = OA | OB | SA | SB;
+
 pub struct Dspic {
     pub pc: u32,
     pub cycles: u64,
     pub icount: u64,
     pub w: [u16; 16],
-    /// alternate W register arrays (CTXTSWP, 1..=4); index 0 is unused
-    pub alt: [[u16; 16]; 5],
+    /// the register contexts not in use (0 = the default set, 1..=4 the alternate sets); the active one is in `w`,
+    /// `acc`, `corcon` and `sr`
+    pub alt: [RegCtx; 5],
+    /// the context in use (`CTXTSTAT.CCTXI`)
     pub ctx: usize,
+    /// CORCON writes in the default context are copied to every context until one is written in an alternate
+    /// context (DS70005158C section 4.2.2); a Reset turns this on again
+    pub corcon_rep: bool,
     pub sr: u16,
     pub corcon: u16,
     pub acc: [i64; 2],
@@ -172,8 +231,13 @@ pub struct Dspic {
     pub src_used: u16,
     pub prev_wmask: u16,
     pub sleeping: Option<u8>,
+    /// The cycle a sleep that only the watchdog can end may jump to at most: the end of the run under way
+    /// (`MachineDs::run`). `u64::MAX` (no run) keeps a sleeping step to one cycle.
+    pub sleep_horizon: u64,
     pub event: Event,
     pub trap_pending: Option<Trap>,
+    /// a stack error found while a higher priority trap was being entered: taken once the priority level is below 12
+    pub stack_deferred: bool,
     pub unmodelled: BTreeSet<String>,
     pub notes: BTreeSet<String>,
     pub p: Periph,
@@ -197,6 +261,7 @@ impl Dspic {
         if dev.device.family != "dspic33" {
             return Err(format!("{}: family {} is not a dsPIC33", dev.device.name, dev.device.family));
         }
+        check_map(dev)?;
         let prog_end = dev.memory.config.start + dev.memory.config.size;
         let prog_words = (prog_end / 2) as usize;
         let gpr = dev.memory.data.gpr.first().ok_or("device has no RAM")?;
@@ -206,7 +271,8 @@ impl Dspic {
             cycles: 0,
             icount: 0,
             w: [0; 16],
-            alt: [[0; 16]; 5],
+            alt: [RegCtx::default(); 5],
+            corcon_rep: true,
             ctx: 0,
             sr: 0,
             corcon: 0x0020,
@@ -246,8 +312,10 @@ impl Dspic {
             src_used: 0,
             prev_wmask: 0,
             sleeping: None,
+            sleep_horizon: u64::MAX,
             event: Event::None,
             trap_pending: None,
+            stack_deferred: false,
             unmodelled: BTreeSet::new(),
             notes: BTreeSet::new(),
             p: Periph::new(dev)?,
@@ -285,13 +353,16 @@ impl Dspic {
                 self.mem[a + 1] = (v >> 8) as u8;
             }
         }
-        let sp = rd16m(&self.mem, 0x1E);
+        // W15 is initialized to 0x1000 during all Resets (DS70005399D section 4.5.1.2); the device file and MDB give
+        // 0x0800, in the SFR space, where the first RETURN would be a stack underflow (`pop16`)
         self.w = [0; 16];
-        self.w[15] = sp;
-        self.alt = [[0; 16]; 5];
-        self.ctx = 0;
+        self.w[15] = STACK_FLOOR;
         self.sr = 0;
         self.corcon = 0x0020;
+        // every context is cleared by a Reset; CORCON's DSP bits start as the default context's
+        self.alt = [RegCtx { corcon: self.corcon & CTX_CORCON, ..Default::default() }; 5];
+        self.ctx = 0;
+        self.corcon_rep = true;
         self.acc = [0; 2];
         self.splim = 0;
         self.splim_set = false;
@@ -318,12 +389,12 @@ impl Dspic {
         self.shadow = None;
         self.sleeping = None;
         self.trap_pending = None;
+        self.stack_deferred = false;
         self.call_depth = 0;
         self.pc = 0;
         self.prev_wmask = 0;
-        for a in 0..0x20 {
-            self.mem[a] = 0;
-        }
+        self.mem[..0x20].fill(0);
+        self.p.reset();
         self.clock_reset();
     }
 
@@ -365,6 +436,8 @@ impl Dspic {
         self.wr8(a as u16, v);
     }
 
+    /// Nothing to bring up to date after debugger `write`s: they go through the same SFR write path as the CPU's, so
+    /// the peripherals already follow them. Kept so every machine has the same debugger calls.
     pub fn settle(&mut self) {}
 
     pub fn fetch(&self, pc: u32) -> u32 {
@@ -427,9 +500,6 @@ impl Dspic {
         let mut n = v & !(RA | DA | OAB | SAB);
         if v & OAB == 0 {
             n &= !(OA | OB);
-        } else {
-            n = (n & !(OA | OB)) | (self.sr & (OA | OB));
-            n = (n & !(OA | OB)) | (v & (OA | OB));
         }
         if v & SAB == 0 {
             n &= !(SA | SB);
@@ -441,7 +511,7 @@ impl Dspic {
     }
 
     fn nstdis(&self) -> bool {
-        self.mem[0x8C1] & 0x80 != 0
+        self.mem[INTCON1 + 1] & 0x80 != 0
     }
 
     fn corcon_write(&mut self, v: u16) {
@@ -456,6 +526,44 @@ impl Dspic {
         }
         n &= !0x0800;
         self.corcon = n;
+        if self.ctx == 0 {
+            if self.corcon_rep {
+                for c in &mut self.alt[1..] {
+                    c.corcon = n & CTX_CORCON;
+                }
+            }
+        } else {
+            self.corcon_rep = false;
+        }
+    }
+
+    /// Makes register context `k` (0..=4) the active one, keeping the one in use; updates `CTXTSTAT.CCTXI`.
+    pub(crate) fn switch_context(&mut self, k: usize) {
+        if k == self.ctx || k >= self.alt.len() {
+            return;
+        }
+        self.alt[self.ctx] = RegCtx { w: self.w, acc: self.acc, corcon: self.corcon & CTX_CORCON, sr: self.sr & CTX_SR };
+        let c = self.alt[k];
+        let w15 = self.w[15];
+        self.w = c.w;
+        self.w[15] = w15;
+        self.acc = c.acc;
+        self.corcon = (self.corcon & !CTX_CORCON) | c.corcon;
+        self.sr = (self.sr & !CTX_SR) | c.sr;
+        self.ctx = k;
+        self.mem[reg::CTXTSTAT + 1] = (self.mem[reg::CTXTSTAT + 1] & 0xF8) | k as u8;
+    }
+
+    /// The alternate context the configuration assigns to interrupt priority level `ipl` (FALTREG `CTXTn`: 0..=6 is
+    /// IPL 1..=7, 7 is not assigned; DS70005399D Register 28-15), if any.
+    pub(crate) fn context_for_ipl(&self, ipl: u8) -> Option<usize> {
+        if !(1..=7).contains(&ipl) {
+            return None;
+        }
+        (1..=4).find(|n| {
+            let name = format!("CTXT{n}");
+            self.cfg.iter().any(|c| c.0 == name) && self.config_field(&name) == u32::from(ipl - 1)
+        })
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -525,10 +633,20 @@ impl Dspic {
             }
             reg::ACCAL => self.acc[0] = (self.acc[0] & !0xFFFF) | i64::from(merge(self.acc[0] as u16)),
             reg::ACCAH => self.acc[0] = (self.acc[0] & !0xFFFF_0000) | i64::from(merge((self.acc[0] >> 16) as u16)) << 16,
-            reg::ACCAU => self.acc[0] = (self.acc[0] & 0xFF_FFFF_FFFF) & !(0xFFi64 << 32) | i64::from(merge((self.acc[0] >> 32) as u16) as u8) << 32,
+            reg::ACCAU => {
+                // bits 39:32; the accumulator is kept sign-extended from bit 39
+                let lo = self.acc[0] & 0xFFFF_FFFF;
+                let u = i64::from(merge((self.acc[0] >> 32) as u16) as u8);
+                self.acc[0] = crate::dspic_dsp::sext40(lo | u << 32);
+            }
             reg::ACCBL => self.acc[1] = (self.acc[1] & !0xFFFF) | i64::from(merge(self.acc[1] as u16)),
             reg::ACCBH => self.acc[1] = (self.acc[1] & !0xFFFF_0000) | i64::from(merge((self.acc[1] >> 16) as u16)) << 16,
-            reg::ACCBU => self.acc[1] = (self.acc[1] & 0xFF_FFFF_FFFF) & !(0xFFi64 << 32) | i64::from(merge((self.acc[1] >> 32) as u16) as u8) << 32,
+            reg::ACCBU => {
+                // bits 39:32; the accumulator is kept sign-extended from bit 39
+                let lo = self.acc[1] & 0xFFFF_FFFF;
+                let u = i64::from(merge((self.acc[1] >> 32) as u16) as u8);
+                self.acc[1] = crate::dspic_dsp::sext40(lo | u << 32);
+            }
             reg::PCL | reg::PCH => {}
             reg::DSRPAG => self.dsrpag = merge(self.dsrpag) & 0x3FF,
             reg::DSWPAG => self.dswpag = merge(self.dswpag) & 0x1FF,
@@ -560,10 +678,11 @@ impl Dspic {
                 let o = rd16m(&self.mem, a);
                 wr16m(&mut self.mem, a, (o & !mask) | (v & mask));
             }
-            0x58..=0x5B => {
+            reg::MSTRPR => {
                 let o = rd16m(&self.mem, a);
                 wr16m(&mut self.mem, a, (o & !mask) | (v & mask));
             }
+            reg::CTXTSTAT => {} // read only (DS70005158C section 3.3)
             _ => return false,
         }
         true
@@ -575,7 +694,7 @@ impl Dspic {
     }
 
     fn addr_error(&mut self) {
-        self.mem[0x8C0] |= 0x08; // ADDRERR (INTCON1 bit 3)
+        self.mem[INTCON1] |= 0x08; // ADDRERR (INTCON1 bit 3)
         self.trap_pending = Some(Trap::Address);
     }
 
@@ -715,13 +834,16 @@ impl Dspic {
         wr16m(&mut self.mem, a, v);
     }
 
-    /// Reads a data byte or word without side effects, for the debugger.
+    /// Reads a data byte without side effects, for the debugger: CPU registers and computed SFRs (`PORTx`, UART
+    /// status) as the CPU would read them (`sfr_view`).
     pub fn peek(&self, ea: u32) -> u8 {
         let a = (ea & 0xFFFF) as usize;
         if a < reg::CPU_END {
             if let Some(w) = self.core_read(a & !1) {
                 return (w >> (8 * (a & 1))) as u8;
             }
+        } else if a < 0x1000 {
+            return (self.sfr_view(a & !1) >> (8 * (a & 1))) as u8;
         }
         if a >= 0x8000 {
             return 0;
@@ -790,6 +912,10 @@ impl Dspic {
                 let a = self.w(r);
                 let n = self.next_addr(r, a, -(st(r) as i32), size, write);
                 self.set_ptr(r, n, write);
+                // `[--W15]` is a pop (POP Wd is MOV [--W15],Wd): below 0x1000 it underflows, as in `pop16`
+                if r == 15 && n < STACK_FLOOR {
+                    self.stack_error();
+                }
                 Some(n)
             }
             Ea::RegOff(r, b) => Some(self.w(r).wrapping_add(self.w(b))),
@@ -865,15 +991,12 @@ impl Dspic {
     }
 
     pub(crate) fn store(&mut self, a: u16, byte: bool, v: u16) {
-        self.stack_check(a);
         if byte {
             self.wr8(a, v as u8)
         } else {
             self.wr16(a, v)
         }
     }
-
-    fn stack_check(&mut self, _a: u16) {}
 
     // ------------------------------------------------------------------------------------------------
     // Stack
@@ -894,15 +1017,17 @@ impl Dspic {
     pub(crate) fn pop16(&mut self) -> u16 {
         self.src_used |= 1 << 15;
         let sp = self.w[15].wrapping_sub(2);
-        if sp < 0x0800 && false {
+        // underflow: a stack error trap when the Stack Pointer goes below 0x1000, the start of RAM (DS70005158C
+        // section 5.4). MDB does not trap here; the manual says the part does.
+        if sp < STACK_FLOOR {
             self.stack_error();
         }
         self.w[15] = sp;
         self.rd16(sp)
     }
 
-    fn stack_error(&mut self) {
-        self.mem[0x8C0] |= 0x04; // STKERR
+    pub(crate) fn stack_error(&mut self) {
+        self.mem[INTCON1] |= 0x04; // STKERR
         self.trap_pending = Some(Trap::Stack);
     }
 

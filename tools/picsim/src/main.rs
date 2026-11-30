@@ -500,9 +500,10 @@ fn run_ds(
     }
     check_dump(&m.debug, dump)?;
     if let Some(p) = pace.as_mut() {
+        p.clocks_per_cycle = 2.0; // Fcy = Fosc/2 (DS70005399D section 9.2)
         p.restart(m.cpu.cycles);
     }
-    let fosc_of = |m: &picsim::machine_ds::MachineDs| (m.cpu.cycles, m.cpu.fosc_mhz() / 2.0);
+    let fosc_of = |m: &picsim::machine_ds::MachineDs| (m.cpu.cycles, m.cpu.fosc_mhz());
     let mut stop = paced_run(pace, max, &mut m, fosc_of, |m, n| m.run(stop_at, n));
     let mut n = 0;
     while let Stop::Breakpoint(pc) = stop {

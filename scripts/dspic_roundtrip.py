@@ -6,7 +6,7 @@ word it gives must be the word we started from (the encodings of the instruction
 Branch-like instructions (relative targets, call/goto) are left out: their field is a relocation, not a word the assembler
 fixes. Usage: dspic_roundtrip.py [--n N] [--seed S] [--top 0xB8,0xB9] [--show]
 """
-import argparse, os, random, re, subprocess, sys, tempfile
+import argparse, atexit, os, random, re, shutil, subprocess, sys, tempfile
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--n", type=int, default=20000)
@@ -34,6 +34,7 @@ for (w, w2), line in zip(words, dis):
         continue
     items.append((w, w2, int(n), text))
 tmp = tempfile.mkdtemp(prefix="dsrt-")
+atexit.register(shutil.rmtree, tmp, ignore_errors=True)
 bad = 0
 
 def assemble(sub):

@@ -25,12 +25,14 @@ pub struct MachineDs {
     pub strict: bool,
     /// Notes about the files loaded, given to the core again after every reset.
     load_notes: Vec<String>,
+    /// `run_over`: the `until` address counts only with W15 at or below this (back in the caller's frame)
+    over_sp: Option<u16>,
 }
 
 impl MachineDs {
     pub fn new(dev: Device) -> Result<MachineDs, String> {
         let cpu = Dspic::new(&dev)?;
-        Ok(MachineDs { cpu, dev, syms: BTreeMap::new(), breakpoints: Vec::new(), debugger: crate::debugger::Debugger::default(), debug: DebugInfo::default(), image: Image::default(), stimulus: None, until_routine: false, strict: false, load_notes: Vec::new() })
+        Ok(MachineDs { cpu, dev, syms: BTreeMap::new(), breakpoints: Vec::new(), debugger: crate::debugger::Debugger::default(), debug: DebugInfo::default(), image: Image::default(), stimulus: None, until_routine: false, strict: false, load_notes: Vec::new(), over_sp: None })
     }
 
     pub fn load_hex(&mut self, text: &str) -> Result<(), String> {
@@ -51,18 +53,22 @@ impl MachineDs {
 
     /// Drive the part as a stimulus file says (see `stimulus.rs`).
     pub fn load_stimulus(&mut self, text: &str) -> Result<(), String> {
-        let st = crate::stimulus::Stimulus::parse(text)?;
+        let st = crate::stimulus::Stimulus::parse_for(text, &self.dev)?;
         st.apply_dspic(&self.dev, &mut self.cpu)?;
         self.stimulus = Some(text.to_string());
         Ok(())
     }
 
-    /// Power-on reset: the core and memory return to their reset state and the program is loaded again.
+    /// Power-on reset: the core and memory return to their reset state and the program is loaded again. A clock
+    /// override in force (`--fosc`, the window's box, the stimulus) stays.
     pub fn reset(&mut self) -> Result<(), String> {
         let mut c = Dspic::new(&self.dev)?;
         c.load(&self.image);
         if let Some(t) = &self.stimulus {
-            crate::stimulus::Stimulus::parse(t)?.apply_dspic(&self.dev, &mut c)?;
+            crate::stimulus::Stimulus::parse_for(t, &self.dev)?.apply_dspic(&self.dev, &mut c)?;
+        }
+        if let Some(f) = self.cpu.p.fosc_override {
+            c.p.set_fosc_override(f);
         }
         self.cpu = c;
         self.cpu.notes.extend(self.load_notes.iter().cloned());
@@ -204,6 +210,24 @@ impl MachineDs {
             return Stop::Unmodelled;
         }
         let limit = self.cpu.cycles.saturating_add(max_cycles);
+        // asleep, a step jumps to the next peripheral event, but not past the end of this run; not with a watchpoint,
+        // condition or recording, which must see every value an SFR counting by itself (TMR1) goes through
+        self.cpu.sleep_horizon = if self.debugger.active() { u64::MAX } else { limit };
+        let stop = self.run_to(until, limit);
+        self.cpu.sleep_horizon = u64::MAX;
+        stop
+    }
+
+    /// Step over a call: runs to the return address `to` of the call made with W15 = `sp`. A deeper (recursive) call
+    /// that returns to the same address has W15 above `sp` and does not count; breakpoints and conditions there do.
+    pub fn run_over(&mut self, to: u32, sp: u16, max_cycles: u64) -> Stop {
+        self.over_sp = Some(sp);
+        let stop = self.run(Some(to), max_cycles);
+        self.over_sp = None;
+        stop
+    }
+
+    fn run_to(&mut self, until: Option<u32>, limit: u64) -> Stop {
         let mut first = true;
         let mut depth = self.cpu.call_depth;
         while self.cpu.cycles < limit {
@@ -211,7 +235,7 @@ impl MachineDs {
             let d = self.cpu.call_depth;
             let called = d > depth;
             depth = d;
-            if Some(pc) == until && (!called || self.until_routine) {
+            if Some(pc) == until && (!called || self.until_routine) && self.over_sp.is_none_or(|sp| self.cpu.w[15] <= sp) {
                 return Stop::Halt;
             }
             if !first && self.breakpoints.contains(&pc) {

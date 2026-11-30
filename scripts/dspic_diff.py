@@ -8,7 +8,7 @@ gives the cycles of the instruction. picsim runs the same program; any differenc
 
 Usage: dspic_diff.py [--tests N] [--seed S] [--per-run K] [--only mnemonic,mnemonic] [--keep]
 """
-import argparse, os, random, re, subprocess, sys, tempfile
+import argparse, os, random, re, shutil, subprocess, sys, tempfile
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--tests", type=int, default=200)
@@ -79,6 +79,7 @@ def assemble_filter(cand):
         # each text is two lines (instruction and nop): the line number says which
         bad = {(e - 2) // 2 for e in errs}
         keep = [t for i, t in enumerate(keep) if i not in bad]
+    shutil.rmtree(tmp, ignore_errors=True)
     return keep
 
 def ptr_regs(text):
@@ -220,5 +221,7 @@ for b in range(0, len(texts), a.per_run):
         if errs:
             bad += 1
             print(f"DIFF {t}: " + "; ".join(errs[:8]))
+    if not a.keep:
+        shutil.rmtree(tmp, ignore_errors=True)
 print(f"{done} tests, {bad} differ")
 sys.exit(1 if bad else 0)

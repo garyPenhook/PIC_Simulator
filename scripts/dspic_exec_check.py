@@ -5,7 +5,7 @@ Usage: dspic_exec_check.py [--basil PATH] [--dir DIR] [names...]
 Each program names its expectations in comments near the top (`' expect: VAR=value ...`, as scripts/exec-test33.py of the
 compiler reads them) and must reach `__halt`.
 """
-import argparse, glob, os, re, subprocess, sys, tempfile
+import argparse, atexit, glob, os, re, shutil, subprocess, sys, tempfile
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--basil", default=os.path.expanduser("~/apps/Basic_Compiler/target/release/basil"))
@@ -19,6 +19,10 @@ run = root + "/target/debug/examples/dspic_run"
 dev = root + "/devices/DSPIC33CK64MC105.toml"
 files = [os.path.join(a.dir, n + ".bas") for n in a.names] if a.names else sorted(glob.glob(a.dir + "/*.bas"))
 work = tempfile.mkdtemp(prefix="dsx-")
+if a.keep:
+    print("kept", work)
+else:
+    atexit.register(shutil.rmtree, work, ignore_errors=True)
 fails = 0
 for src in files:
     name = os.path.splitext(os.path.basename(src))[0]

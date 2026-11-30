@@ -10,6 +10,8 @@ pub const IEC_BASE: usize = 0x820;
 pub const IPC_BASE: usize = 0x840;
 pub const INTCON1: usize = 0x8C0;
 pub const INTCON2: usize = 0x8C2;
+pub const INTCON3: usize = 0x8C4;
+pub const RCON: usize = 0xF80;
 pub const INTTREG: usize = 0x8C8;
 /// IRQ numbers go up to the last IFS register the part has (IFS11 at 0x816 -> IRQ 191)
 pub const IRQ_MAX: usize = 192;
@@ -61,31 +63,49 @@ impl Dspic {
     }
 
     /// Any interrupt with its flag and enable set, whatever its priority: what wakes the part from Sleep or Idle.
-    fn irq_wake(&self) -> bool {
+    pub(crate) fn irq_wake(&self) -> bool {
         (0..IRQ_MAX / 16).any(|r| self.mem16(IFS_BASE + 2 * r) & self.mem16(IEC_BASE + 2 * r) != 0)
     }
 
     /// Takes a pending trap or interrupt. Returns true when it did (the entry took its cycles).
     pub fn take_exception(&mut self) -> bool {
+        if self.trap_pending.is_none() && self.stack_deferred && self.ipl() < 12 {
+            self.stack_deferred = false;
+            self.trap_pending = Some(Trap::Stack);
+        }
         if let Some(t) = self.trap_pending.take() {
-            self.enter(t.vector(), 15, t.number() + 0, 4);
+            // a stack error found while stacking a trap: above the math error trap (stack 12, math 11) it is taken at
+            // once; below the generic soft trap (13) and the hard traps (13-15) it waits until their handler is done
+            // (DS70000600E sections 3.1, 3.1.4, 3.2.1). The stack error trap's own entry does not raise it again.
+            let overrun = self.enter(t.vector(), 15, t.number(), 4);
+            if overrun && t == Trap::Math {
+                self.stack_error();
+            } else if overrun && t != Trap::Stack {
+                self.mem[INTCON1] |= 0x04; // STKERR
+                self.stack_deferred = true;
+            }
             return true;
         }
         if let Some((irq, pri)) = self.irq_ready() {
             let vec = 0x14 + 2 * irq as u32;
-            self.enter(vec, pri, irq as u8 + 8, 4);
+            if self.enter(vec, pri, irq as u8 + 8, 4) {
+                self.stack_error();
+            }
             return true;
         }
         false
     }
 
-    /// Stacks the PC and `SRL`/IPL3, raises the priority level and loads the PC from the vector table.
-    fn enter(&mut self, vector: u32, new_ipl: u8, number: u8, cycles: u64) {
+    /// Stacks the PC and `SRL`/IPL3, raises the priority level and loads the PC from the vector table. Returns true when
+    /// a push went past `SPLIM` (once a word has been written to it): an interrupt that occurs with W15 above the limit is
+    /// a stack error (DS70005158C section 5.3 note). The frame is written all the same, so the handler can return.
+    fn enter(&mut self, vector: u32, new_ipl: u8, number: u8, cycles: u64) -> bool {
         let pc = self.pc;
-        let sr_low = (self.sr_read() & 0xFF) as u16;
+        let sr_low = self.sr_read() & 0xFF;
         let lo = (pc as u16 & 0xFFFE) | u16::from(self.sfa);
         let ipl3 = u16::from(self.corcon & CC_IPL3 != 0);
         let hi = (sr_low << 8) | (ipl3 << 7) | ((pc >> 16) & 0x7F) as u16;
+        let overrun = self.splim_set && (self.w[15] > self.splim || self.w[15].wrapping_add(2) > self.splim);
         self.push_raw(lo);
         self.push_raw(hi);
         self.sfa = false;
@@ -101,6 +121,7 @@ impl Dspic {
         self.sleeping = None;
         self.call_depth += 1;
         self.context_enter(new_ipl);
+        overrun
     }
 
     fn push_raw(&mut self, v: u16) {
@@ -114,13 +135,18 @@ impl Dspic {
         self.wr16(a, v);
     }
 
-    pub(crate) fn context_enter(&mut self, _ipl: u8) {}
+    /// Interrupt entry at priority `ipl`: the alternate register context assigned to that level becomes the active one;
+    /// with none assigned the context in use stays (DS70005158C section 4.2, DS70000600E section 3.4.2).
+    pub(crate) fn context_enter(&mut self, ipl: u8) {
+        if let Some(n) = self.context_for_ipl(ipl) {
+            self.switch_context(n);
+        }
+    }
 
     pub(crate) fn on_pwrsav(&mut self, k: u8) {
         // RCON: WDTO, SLEEP, IDLE
-        let rcon = 0xF80;
-        self.mem[rcon] &= !0x1C;
-        self.mem[rcon] |= if k == 0 { 0x08 } else { 0x04 };
+        self.mem[RCON] &= !0x1C;
+        self.mem[RCON] |= if k == 0 { 0x08 } else { 0x04 };
     }
 
     pub(crate) fn check_wake(&mut self) {
@@ -132,8 +158,40 @@ impl Dspic {
         }
     }
 
-    /// True when the part sleeps and nothing can wake it (no enabled interrupt, no watchdog).
+    /// True when the part sleeps and nothing can wake it: no interrupt pending, no watchdog, and either no interrupt
+    /// enabled or no peripheral with anything under way or still to come that could raise one.
     pub fn sleep_dead(&self) -> bool {
-        self.sleeping.is_some() && !self.irq_wake() && !self.p.can_wake()
+        self.sleeping.is_some() && !self.irq_wake() && !self.wdt_enabled() && (self.periph_quiet() || !self.irq_enabled())
+    }
+
+    /// Any interrupt enabled (IECx), pending or not.
+    fn irq_enabled(&self) -> bool {
+        (0..IRQ_MAX / 16).any(|r| self.mem16(IEC_BASE + 2 * r) != 0)
+    }
+
+    /// The first cycle after `p.last` at which a peripheral can change anything while the CPU sleeps: the watchdog
+    /// time-out, a Timer1 match, a stimulus pin change, a UART character, the end of an ADC conversion or of a clock
+    /// switch. `u64::MAX` when nothing is to come. Stepping straight to it loses nothing: each model catches up
+    /// over a gap in one go.
+    pub(crate) fn sleep_next_event(&self) -> u64 {
+        let mut t = self.uart_next();
+        if self.wdt_enabled() {
+            let left = self.wdt_period_cycles().max(1).saturating_sub(self.p.wdt_count);
+            t = t.min(self.p.last.saturating_add(left));
+        }
+        for x in [self.timer1_next(), self.p.pin_events.first().map(|e| e.1), self.p.adc.conv.map(|c| c.0), self.clock.switch_at] {
+            t = t.min(x.unwrap_or(u64::MAX));
+        }
+        t
+    }
+
+    /// True when no peripheral has anything under way or still to come (Timer1 off, no pin change or UART character
+    /// due, no conversion, no clock switch): asleep, only the watchdog can then change anything.
+    fn periph_quiet(&self) -> bool {
+        !self.p.t1_on
+            && self.p.pin_events.is_empty()
+            && self.p.adc.conv.is_none()
+            && self.clock.switch_at.is_none()
+            && self.p.uart.iter().all(|u| u.tx_fifo.is_empty() && u.shifting.is_none() && u.receiving.is_none() && u.queue.is_empty())
     }
 }

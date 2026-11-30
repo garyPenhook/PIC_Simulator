@@ -42,7 +42,7 @@ fn main() {
     }
     let mut c = Dspic::new(&dev).unwrap();
     if let Some(i) = a.iter().position(|x| x == "--stim") {
-        picsim::stimulus::Stimulus::parse(&std::fs::read_to_string(&a[i + 1]).unwrap()).unwrap().apply_dspic(&dev, &mut c).unwrap();
+        picsim::stimulus::Stimulus::parse_for(&std::fs::read_to_string(&a[i + 1]).unwrap(), &dev).unwrap().apply_dspic(&dev, &mut c).unwrap();
     }
     c.load(&picsim::hex::Image::parse(&hex).unwrap());
     let mut last = 0u64;

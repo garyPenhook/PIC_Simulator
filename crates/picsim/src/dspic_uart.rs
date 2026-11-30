@@ -8,7 +8,7 @@ use crate::periph::RxStream;
 use std::collections::VecDeque;
 
 /// Register base, then (TX, RX, error, event) interrupt request numbers.
-const UARTS: [(usize, [usize; 4]); 3] = [(0x238, [12, 11, 49, 189]), (0x260, [28, 27, 50, 190]), (0xF00, [58, 57, 56, 191])];
+pub(crate) const UARTS: [(usize, [usize; 4]); 3] = [(0x238, [12, 11, 49, 189]), (0x260, [28, 27, 50, 190]), (0xF00, [58, 57, 56, 191])];
 const FIFO: usize = 8;
 
 #[derive(Clone, Default)]
@@ -65,17 +65,21 @@ impl Dspic {
     }
 
     pub(crate) fn uart_at(&self, a: usize) -> Option<(usize, usize)> {
-        for n in 0..3 {
-            let b = Self::u_base(n);
-            if a >= b && a < b + 0x14 && self.p.has_uart[n] {
-                return Some((n, a - b));
-            }
-        }
-        None
+        (0..3).find(|&n| self.p.has_uart[n] && (Self::u_base(n)..Self::u_base(n) + 0x14).contains(&a)).map(|n| (n, a - Self::u_base(n)))
     }
 
     /// Reads a UART register; `None` is plain storage.
     pub(crate) fn uart_read(&mut self, n: usize, off: usize) -> Option<u16> {
+        if off == 0xC {
+            let st = &mut self.p.uart[n];
+            return Some(st.rx_fifo.pop_front().map_or(0, |(v, _)| v));
+        }
+        self.uart_view(n, off)
+    }
+
+    /// The value a UART register reads, without its side effects (`UxRXREG` shows the oldest character and keeps it):
+    /// what the debugger shows.
+    pub(crate) fn uart_view(&self, n: usize, off: usize) -> Option<u16> {
         let b = Self::u_base(n);
         match off {
             4 => {
@@ -96,11 +100,7 @@ impl Dspic {
                 v |= self.u_word(b + 6) & 0x7000 | self.u_word(b + 6) & 0x0700;
                 Some(v)
             }
-            0xC => {
-                let st = &mut self.p.uart[n];
-                let v = st.rx_fifo.pop_front().map_or(0, |(v, _)| v);
-                Some(v)
-            }
+            0xC => Some(self.p.uart[n].rx_fifo.front().map_or(0, |(v, _)| *v)),
             _ => None,
         }
     }
@@ -178,7 +178,11 @@ impl Dspic {
     pub(crate) fn uart_advance(&mut self) {
         let now = self.cycles;
         for n in 0..3 {
-            if !self.p.has_uart[n] || !self.u_on(n) {
+            if !self.p.has_uart[n] {
+                continue;
+            }
+            if !self.u_on(n) {
+                self.uart_drop_rx(n, now);
                 continue;
             }
             // transmitter
@@ -198,6 +202,7 @@ impl Dspic {
             }
             // receiver
             if self.u_word(Self::u_base(n)) & 0x10 == 0 {
+                self.uart_drop_rx(n, now);
                 continue;
             }
             loop {
@@ -240,6 +245,48 @@ impl Dspic {
                 self.raise_irq(UARTS[n].1[1]);
             }
         }
+    }
+
+    /// With the receiver off (URXEN = 0 or the UART off) the line is not watched: a character in flight and every stimulus
+    /// character whose Start bit falls before `now` are lost, as on the wire (the PIC UART models do the same).
+    fn uart_drop_rx(&mut self, n: usize, now: u64) {
+        if self.p.uart[n].receiving.is_none() && self.p.uart[n].queue.iter().all(|f| f.at > now) {
+            return; // nothing on the line yet (called on every advance of a UART that is off)
+        }
+        let (bit, chars) = (self.u_bit_cycles(n), self.u_char_bits(n));
+        let st = &mut self.p.uart[n];
+        st.receiving = None;
+        // every stream, not only the first: a later one can have started before `now` too
+        for s in st.queue.iter_mut() {
+            while s.at <= now && s.words.pop_front().is_some() {
+                s.at += chars * s.bit.unwrap_or(bit) + s.gap;
+            }
+        }
+        st.queue.retain(|s| !s.words.is_empty());
+        st.queue.make_contiguous().sort_by_key(|s| s.at); // the order `uart_feed` keeps: by the next start
+    }
+
+    /// The earliest cycle at which a UART finishes sending or receiving a character, or a stimulus character starts:
+    /// what `uart_advance` acts on next. A UART that is off has nothing to come (`u64::MAX`).
+    pub(crate) fn uart_next(&self) -> u64 {
+        let mut t = u64::MAX;
+        for n in 0..3 {
+            if !self.p.has_uart[n] || !self.u_on(n) {
+                continue;
+            }
+            let st = &self.p.uart[n];
+            if let Some((_, done)) = st.shifting {
+                t = t.min(done);
+            }
+            if self.u_word(Self::u_base(n)) & 0x10 != 0 {
+                if let Some((end, ..)) = st.receiving {
+                    t = t.min(end);
+                } else if let Some(front) = st.queue.front() {
+                    t = t.min(front.at);
+                }
+            }
+        }
+        t
     }
 
     /// Queues characters for the receiver of UART `port` (1..=3).

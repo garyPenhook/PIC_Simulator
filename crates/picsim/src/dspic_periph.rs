@@ -101,6 +101,23 @@ impl Periph {
         Ok(Periph { a, last: 0, pins_in: vec![0; n], t1_frac: 0, t1_on: false, nvm_latch: [0xFF_FFFF; 4], nvm_key: 0, nvm_unlocked: false, wdt_count: 0, wdt_woke: false, modelled: Vec::new(), fosc_override: None, uart: vec![Default::default(); 3], adc: Default::default(), has_uart: [dev.find_sfr("U1MODE").is_some(), dev.find_sfr("U2MODE").is_some(), dev.find_sfr("U3MODE").is_some()], tx: crate::log::Log::new(), pin_events: Vec::new(), adc_in: Vec::new(), names })
     }
 
+    /// The peripheral state a Reset clears (the SFR bytes are reset by `apply_por`). What the outside world drives is
+    /// kept: the pin levels and pin events still to come, the UART receive streams and `[[adc]]` values of the
+    /// stimulus, the transmit log and a frequency override.
+    pub fn reset(&mut self) {
+        self.t1_frac = 0;
+        self.t1_on = false;
+        self.nvm_key = 0;
+        self.nvm_unlocked = false;
+        self.wdt_count = 0;
+        self.wdt_woke = false;
+        for u in &mut self.uart {
+            let queue = std::mem::take(&mut u.queue);
+            *u = crate::dspic_uart::UartState { queue, ..Default::default() };
+        }
+        self.adc = Default::default();
+    }
+
     pub fn clrwdt(&mut self) {
         self.wdt_count = 0;
     }
@@ -109,14 +126,15 @@ impl Periph {
         std::mem::take(&mut self.wdt_woke)
     }
 
-    pub fn can_wake(&self) -> bool {
-        false
-    }
-
-    /// The oscillator frequency in MHz (the FRC at 8 MHz until the clock models are in).
-
+    /// Runs the part at `f` MHz whatever the oscillator registers say (`--fosc`, the window's Fosc box, a stimulus
+    /// file's `fosc_mhz`).
     pub fn set_fosc_override(&mut self, f: f64) {
         self.fosc_override = Some(f);
+    }
+
+    /// Goes back to the clock the oscillator registers give.
+    pub fn clear_fosc_override(&mut self) {
+        self.fosc_override = None;
     }
 }
 
@@ -180,6 +198,25 @@ impl Dspic {
         self.m16(a)
     }
 
+    /// The value an SFR word reads, without side effects and without advancing the peripherals: `PORTx` from the
+    /// pins, the UART status flags, `ADCON5L`; otherwise the stored word. For the debugger and the views (`peek`).
+    pub fn sfr_view(&self, a: usize) -> u16 {
+        if Self::adc_owns(a)
+            && let Some(v) = self.adc_view(a)
+        {
+            return v;
+        }
+        if let Some((n, off)) = self.uart_at(a)
+            && let Some(v) = self.uart_view(n, off)
+        {
+            return v;
+        }
+        if let Some((i, 2)) = self.port_of(a) {
+            return self.port_read(i);
+        }
+        self.m16(a)
+    }
+
     fn note_unmodelled(&mut self, a: usize) {
         if self.p.is_modelled(a) {
             return;
@@ -235,7 +272,7 @@ impl Dspic {
             self.adc_write(a, v, mask);
             return;
         }
-        if a == 0xF84 {
+        if a == crate::dspic_clock::OSCCON {
             self.osccon_write(v, mask);
             return;
         }
@@ -290,27 +327,36 @@ impl Dspic {
             return;
         }
         let pr = u64::from(self.m16(a.pr1));
-        let mut tmr = u64::from(self.m16(a.tmr1));
-        let mut left = ticks;
-        let mut fired = false;
-        while left > 0 {
-            if tmr + left <= pr {
-                tmr += left;
-                break;
-            }
-            // reach PR1: the next tick after the match clears the counter and sets the flag
-            let to_match = pr.saturating_sub(tmr);
-            left -= to_match + 1;
-            tmr = 0;
-            fired = true;
-            if pr == 0 && left == 0 {
-                break;
-            }
-        }
+        let tmr = u64::from(self.m16(a.tmr1));
+        // the tick after the match with PR1 clears the counter and sets the flag; after the first match the counter
+        // wraps every PR1 + 1 ticks (worked out at once, so a long gap costs no loop)
+        let (tmr, fired) = if tmr + ticks <= pr {
+            (tmr + ticks, false)
+        } else {
+            let first = pr.saturating_sub(tmr) + 1;
+            ((ticks - first) % (pr + 1), true)
+        };
         self.set16(a.tmr1, tmr as u16);
         if fired {
             self.raise_irq(1); // T1IF (IFS0 bit 1)
         }
+    }
+
+    /// The cycle at which Timer1 next matches PR1 (and sets T1IF), when it counts the instruction clock.
+    pub(crate) fn timer1_next(&self) -> Option<u64> {
+        let a = &self.p.a;
+        if a.t1con == 0 || !self.p.t1_on {
+            return None;
+        }
+        let con = self.m16(a.t1con);
+        if con & 2 != 0 && (con >> 8) & 3 == 0 {
+            return None; // T1CK pin: no tick to come
+        }
+        let presc: u64 = [1, 8, 64, 256][((con >> 4) & 3) as usize];
+        let (pr, tmr) = (u64::from(self.m16(a.pr1)), u64::from(self.m16(a.tmr1)));
+        // as `timer1`: the tick after the match fires; a counter above PR1 fires on the next tick
+        let ticks = if tmr <= pr { pr - tmr + 1 } else { 1 };
+        Some(self.p.last + (ticks * presc).saturating_sub(self.p.t1_frac).max(1))
     }
 
     // ---- NVM ----
@@ -333,14 +379,22 @@ impl Dspic {
     fn nvmcon_write(&mut self, new: u16) {
         let a = self.p.a.nvmcon;
         let old = self.m16(a);
-        // WR (bit 15) is set by software only with the key sequence done; the operation runs at once
-        let mut v = new & !0x8000;
-        if new & 0x8000 != 0 && self.p.nvm_unlocked && old & 0x4000 != 0 {
+        // DS70005399D Register 5-1: WREN, NVMSIDL, RPDF and NVMOP are read/write; WRERR and URERR can only be
+        // cleared; WR (bit 15) is set by software only with the key sequence done and WREN set, and the operation
+        // runs at once, so WR reads 0 again. A WR set without the unlock sequence is an improper sequence: WRERR. With
+        // WREN clear the operation is inhibited.
+        const WRITABLE: u16 = 0x4000 | 0x1000 | 0x0200 | 0x000F;
+        const CLEARABLE: u16 = 0x2000 | 0x0100;
+        let mut v = (new & WRITABLE) | (old & new & CLEARABLE);
+        if new & 0x8000 != 0 {
+            if !self.p.nvm_unlocked {
+                v |= 0x2000;
+            } else if old & 0x4000 != 0 {
+                self.nvm_operation(new & 0x000F);
+            }
             self.p.nvm_unlocked = false;
-            self.nvm_operation(new & 0x000F);
         }
-        v &= !0x1000 | 0;
-        self.set16(a, v | (old & 0x0000));
+        self.set16(a, v);
     }
 
     fn nvm_operation(&mut self, op: u16) {
@@ -397,10 +451,11 @@ impl Dspic {
 impl Periph {
     fn is_modelled(&self, a: usize) -> bool {
         let x = &self.a;
-        a == x.t1con || a == x.tmr1 || a == x.pr1 || a == x.nvmcon || a == x.nvmkey || a == x.nvmadrl || a == x.nvmadrh || a == x.rcon || a == x.wdtconl || (0xF84..0xF8C).contains(&a)
+        a == x.t1con || a == x.tmr1 || a == x.pr1 || a == x.nvmcon || a == x.nvmkey || a == x.nvmadrl || a == x.nvmadrh || a == x.rcon || a == x.wdtconl
+            || (crate::dspic_clock::OSCCON..crate::dspic_clock::PLLDIV + 2).contains(&a)
             || x.ports.iter().any(|p| [p.ansel, p.tris, p.port, p.lat, p.odc].contains(&a))
             || (0x800..0x8E0).contains(&a) || Dspic::adc_owns(a)
-            || (0x238..0x24C).contains(&a) || (0x248..0x24A).contains(&a) || (0x260..0x274).contains(&a) || (0xF00..0xF14).contains(&a)
+            || crate::dspic_uart::UARTS.iter().any(|(b, _)| (*b..*b + 0x14).contains(&a))
     }
 }
 
@@ -415,6 +470,11 @@ impl Dspic {
 }
 
 impl Dspic {
+    /// The pins port `letter` has (one bit each), or `None` when the part has no such port.
+    pub fn port_pins(&self, letter: u8) -> Option<u16> {
+        self.p.a.ports.iter().find(|p| p.letter == letter).map(|p| p.mask)
+    }
+
     /// Drives the pins of port `letter` from cycle `at` on (`mask` selects the pins, `val` their levels).
     pub fn pin_feed(&mut self, letter: u8, at: u64, mask: u16, val: u16) -> bool {
         let Some(i) = self.p.a.ports.iter().position(|p| p.letter == letter) else { return false };

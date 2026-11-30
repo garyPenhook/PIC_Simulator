@@ -1,5 +1,6 @@
 //! Stimulus file: what the outside world does to the part over time (TOML).
 //! Time fields accept cycle integers or strings with ns/us/ms/s/cycles; physical units require explicit `fosc_mhz`.
+//! An instruction cycle is 4 Fosc clocks on the PIC16/PIC18 and 2 on the dsPIC33 (`Stimulus::parse_for`).
 //! `[[clock]]` supplies periodic pin edges, `[[uart_device]]` repeatable request/reply rules,
 //! and `[[i2c]] mode = "memory"` a device with 256 registers and a wrapping pointer (see docs/MANUAL.md).
 //!
@@ -54,7 +55,7 @@
 //! [[port]]            # several pins at once
 //! port = "B"
 //! value = 0x21        # levels of the pins in `mask`
-//! mask = 0xFF         # default 0xFF
+//! mask = 0xFF         # default 0xFF (0xFFFF on a dsPIC33: every pin the port has, value bits beyond them ignored)
 //! at = 0
 //!
 //! [[bounce]]          # a contact that chatters before it settles: 1 + 2 x bounces changes of one input pin
@@ -123,10 +124,37 @@ pub struct Stimulus {
     pub clb: Option<crate::periph::clb::Cfg>,
 }
 
+/// How a stimulus file's clock becomes instruction cycles: Fosc clocks per cycle and the largest `fosc_mhz` accepted;
+/// and the pins a `[[port]]` without a `mask` drives.
+#[derive(Clone, Copy)]
+struct Timing {
+    clocks_per_cycle: f64,
+    fosc_max: f64,
+    port_mask: u16,
+}
+
+/// The PIC16/PIC18 timing: Fcy = Fosc/4, `fosc_mhz` up to 64; 8-bit ports.
+const PIC_TIMING: Timing = Timing { clocks_per_cycle: 4.0, fosc_max: 64.0, port_mask: 0xFF };
+
+/// A dsPIC33 `[[port]]` mask that stands for every pin the port has (`apply_dspic` narrows it to them).
+const WHOLE_PORT: u16 = 0xFFFF;
+
 impl Stimulus {
+    /// Parses a stimulus file for a PIC16 or PIC18 (an instruction cycle is 4 Fosc clocks, `fosc_mhz` up to 64).
     pub fn parse(text: &str) -> Result<Stimulus, String> {
+        Self::parse_timed(text, PIC_TIMING)
+    }
+
+    /// Parses a stimulus file for `dev`: on a dsPIC33 an instruction cycle is 2 Fosc clocks (Fcy = Fosc/2, DS70005399D
+    /// section 9.2) and `fosc_mhz` may go up to the part's maximum; other parts as `parse`.
+    pub fn parse_for(text: &str, dev: &Device) -> Result<Stimulus, String> {
+        let t = if dev.device.family == "dspic33" { Timing { clocks_per_cycle: 2.0, fosc_max: dev.fosc_max_mhz(), port_mask: WHOLE_PORT } } else { PIC_TIMING };
+        Self::parse_timed(text, t)
+    }
+
+    fn parse_timed(text: &str, timing: Timing) -> Result<Stimulus, String> {
         let mut doc: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
-        normalize_times(&mut doc)?;
+        normalize_times(&mut doc, timing)?;
         let mut st = Stimulus::default();
         // [[bounce]] changes are kept apart and put before the [[pin]]/[[port]] ones at the end, whatever order the keys
         // come in: at a cycle both name, the [[pin]]/[[port]] level wins (`Drive::push` keeps the order changes were added in).
@@ -222,7 +250,7 @@ impl Stimulus {
                         };
                         st.pins.push((letter, at, 1u16 << bit, u16::from(level) << bit));
                     } else {
-                        let mask = int("mask", 0xFFFF)?.unwrap_or(0xFF) as u16;
+                        let mask = int("mask", 0xFFFF)?.map_or(timing.port_mask, |m| m as u16);
                         st.pins.push((letter, at, mask, int("value", 0xFFFF)?.ok_or("port needs value")? as u16));
                     }
                 }
@@ -256,8 +284,8 @@ impl Stimulus {
             }
             if k == "fosc_mhz" {
                 st.fosc_given = true;
-                let f = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|f| *f >= 0.0 && *f <= 64.0);
-                st.board.fosc_mhz = f.ok_or("fosc_mhz must be a number in 0..64")?;
+                let f = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|f| *f >= 0.0 && *f <= timing.fosc_max);
+                st.board.fosc_mhz = f.ok_or(format!("fosc_mhz must be a number in 0..{}", timing.fosc_max))?;
                 continue;
             }
             if k == "led" || k == "oled" {
@@ -501,19 +529,37 @@ impl Stimulus {
         Ok(st)
     }
 
-    /// The same for a PIC16 core, which models the EUSART receivers, the ADC inputs and the port pins only: any other section is an
+    /// Applies the stimulus to a dsPIC33 core: pins, UART receivers, ADC inputs and the clock. Any other section is an
     /// error rather than being ignored.
-    /// Applies the stimulus to a dsPIC33 core: pins, UART, ADC and the board's LEDs.
     pub fn apply_dspic(self, dev: &Device, cpu: &mut crate::dspic::Dspic) -> Result<(), String> {
-        for (what, used) in [("spi", !self.spi.is_empty()), ("i2c", !self.i2c.is_empty()), ("i2c_host", !self.i2c_host.is_empty()), ("analog", !self.analog.is_empty()), ("mclr", !self.mclr.is_empty()), ("clock", !self.clocks.is_empty()), ("bounce", !self.bounce_pins.is_empty())] {
-            if used {
-                return Err(format!("{}: [[{what}]] is not modelled on dsPIC33 parts yet; [[pin]]/[[port]], [[uart]], [[adc]] are", dev.device.name));
-            }
+        let unsupported = [
+            ("[[spi]]", !self.spi.is_empty()),
+            ("[[i2c]]", !self.i2c.is_empty()),
+            ("[[i2c_host]]", !self.i2c_host.is_empty()),
+            ("[[analog]]", !self.analog.is_empty()),
+            ("[[mclr]]", !self.mclr.is_empty()),
+            ("[[clock]]", !self.clocks.is_empty()),
+            ("[[bounce]]", !self.bounce_pins.is_empty()),
+            ("[[led]]", !self.board.leds.is_empty()),
+            ("[[oled]]", !self.board.oleds.is_empty()),
+            ("[[uart_device]]", !self.uart_devices.is_empty()),
+            ("[clb]", self.clb.is_some()),
+        ];
+        if let Some((what, _)) = unsupported.iter().find(|(_, used)| *used) {
+            return Err(format!("{}: {what} is not modelled on dsPIC33 parts yet; [[pin]]/[[port]], [[uart]], [[adc]] and fosc_mhz are", dev.device.name));
         }
         for (letter, at, mask, val) in self.pins {
-            if !cpu.pin_feed(letter, at, mask, val) {
+            let Some(pins) = cpu.port_pins(letter) else {
                 return Err(format!("{}: no PORT{} on this part", dev.device.name, letter as char));
+            };
+            // 0xFFFF is the whole port: the levels of the pins it has. Otherwise a mask or a level naming a pin the port
+            // does not have is a mistake in the file.
+            let outside = if mask == WHOLE_PORT { 0 } else { (mask | val) & !pins };
+            if outside != 0 {
+                let l = letter as char;
+                return Err(format!("{}: PORT{l} has no pin R{l}{} (its pins are 0x{pins:04X})", dev.device.name, outside.trailing_zeros()));
             }
+            cpu.pin_feed(letter, at, mask & pins, val & pins);
         }
         for (port, rx) in self.uart {
             if !cpu.uart_feed(port, rx) {
@@ -524,11 +570,18 @@ impl Stimulus {
             cpu.adc_feed(ch, at, v);
         }
         if self.fosc_given {
-            cpu.p.set_fosc_override(self.board.fosc_mhz);
+            // zero restores the firmware's clock, as on the other parts
+            if self.board.fosc_mhz > 0.0 {
+                cpu.p.set_fosc_override(self.board.fosc_mhz);
+            } else {
+                cpu.p.clear_fosc_override();
+            }
         }
         Ok(())
     }
 
+    /// The same for a PIC16 core, which models the EUSART receivers, the ADC inputs and the port pins only: any other section is an
+    /// error rather than being ignored.
     pub fn apply16(self, dev: &Device, cpu: &mut crate::pic16::Pic16) -> Result<(), String> {
         let other = [
             ("spi", !self.spi.is_empty()),
@@ -672,7 +725,7 @@ impl Stimulus {
 }
 
 /// Resolve physical times once at load time; firmware oscillator changes do not retime a file.
-fn normalize_times(doc: &mut toml::Table) -> Result<(), String> {
+fn normalize_times(doc: &mut toml::Table, timing: Timing) -> Result<(), String> {
     let fosc = doc.get("fosc_mhz").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)));
     for section in ["uart", "uart_device", "pin", "port", "bounce", "clock", "mclr", "adc", "analog"] {
         let Some(entries) = doc.get_mut(section).and_then(|v| v.as_array_mut()) else { continue; };
@@ -688,8 +741,8 @@ fn normalize_times(doc: &mut toml::Table) -> Result<(), String> {
             for key in keys {
                 if let Some(value) = t.get_mut(*key) {
                     if let Some(a) = value.as_array_mut() {
-                        for v in a { normalize_time(v, fosc, section, key)?; }
-                    } else { normalize_time(value, fosc, section, key)?; }
+                        for v in a { normalize_time(v, fosc, timing, section, key)?; }
+                    } else { normalize_time(value, fosc, timing, section, key)?; }
                 }
             }
         }
@@ -697,7 +750,7 @@ fn normalize_times(doc: &mut toml::Table) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_time(value: &mut toml::Value, fosc: Option<f64>, section: &str, key: &str) -> Result<(), String> {
+fn normalize_time(value: &mut toml::Value, fosc: Option<f64>, timing: Timing, section: &str, key: &str) -> Result<(), String> {
     let Some(text) = value.as_str() else { return Ok(()); };
     let error = || format!("{section}.{key}: expected a non-negative time with ns, us, ms, s or cycles (maximum {MAX_CYCLES} cycles)");
     let text = text.trim();
@@ -705,9 +758,9 @@ fn normalize_time(value: &mut toml::Value, fosc: Option<f64>, section: &str, key
         else {
             let (n, seconds) = [("ns", 1e-9), ("us", 1e-6), ("ms", 1e-3), ("s", 1.0)].into_iter()
                 .find_map(|(unit, scale)| text.strip_suffix(unit).map(|n| (n, scale))).ok_or_else(error)?;
-            let mhz = fosc.filter(|f| f.is_finite() && *f > 0.0 && *f <= 64.0)
+            let mhz = fosc.filter(|f| f.is_finite() && *f > 0.0 && *f <= timing.fosc_max)
                 .ok_or(format!("{section}.{key}: physical time units require an explicit positive fosc_mhz"))?;
-            (n, seconds * mhz * 1e6 / 4.0)
+            (n, seconds * mhz * 1e6 / timing.clocks_per_cycle)
         };
     let number: f64 = number.trim().parse().map_err(|_| error())?;
     let cycles = number * scale;

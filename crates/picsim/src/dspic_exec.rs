@@ -3,6 +3,7 @@
 
 use crate::dspic::*;
 use crate::dspic_isa::*;
+use crate::dspic_exc::{INTCON1, INTCON3};
 use crate::dspic_isa::Un as UnOp;
 
 impl Dspic {
@@ -10,8 +11,15 @@ impl Dspic {
     pub fn step(&mut self) {
         self.extra = 0;
         if self.sleeping.is_some() {
-            // asleep: the clock runs, the CPU does not; the peripherals wake it (`wake`)
+            // asleep: the clock runs, the CPU does not; the peripherals wake it (`check_wake`)
             self.cycles += 1;
+            let wake_due = self.irq_wake() || self.trap_pending.is_some() || self.p.wdt_woke;
+            if self.sleep_horizon != u64::MAX && !wake_due {
+                // go straight to the next thing a peripheral does, or to the end of the run under way (`MachineDs::run`
+                // sets the bound; a single step stays one cycle)
+                let to = self.sleep_next_event().min(self.sleep_horizon);
+                self.cycles = self.cycles.max(to);
+            }
             self.advance_periph();
             self.check_wake();
             return;
@@ -71,7 +79,7 @@ impl Dspic {
         if self.disicnt > 0 {
             self.disicnt = self.disicnt.saturating_sub(total as u16);
             if self.disicnt == 0 {
-                self.mem[0x8C1] &= !0x40;
+                self.mem[INTCON1 + 1] &= !0x40;
             }
         }
         self.advance_periph();
@@ -93,15 +101,15 @@ impl Dspic {
 
     pub(crate) fn illegal(&mut self) {
         // an unimplemented opcode is an address error trap on the dsPIC33 (the "illegal opcode trap")
-        self.mem[0x8C0] |= 0x08;
+        self.mem[INTCON1] |= 0x08;
         self.trap_pending = Some(Trap::Address);
     }
 
     fn math_error(&mut self, bit: u16) {
         // INTCON1: MATHERR bit 4 plus the cause (DIV0ERR bit 6, SFTACERR bit 7)
-        let v = u16::from(self.mem[0x8C0]) | u16::from(self.mem[0x8C1]) << 8 | 0x10 | bit;
-        self.mem[0x8C0] = v as u8;
-        self.mem[0x8C1] = (v >> 8) as u8;
+        let v = u16::from(self.mem[INTCON1]) | u16::from(self.mem[INTCON1 + 1]) << 8 | 0x10 | bit;
+        self.mem[INTCON1] = v as u8;
+        self.mem[INTCON1 + 1] = (v >> 8) as u8;
         self.trap_pending = Some(Trap::Math);
     }
 
@@ -344,7 +352,7 @@ impl Dspic {
             }
             Disi { k } => {
                 self.disicnt = k;
-                self.mem[0x8C1] |= 0x40;
+                self.mem[INTCON1 + 1] |= 0x40;
             }
             Pwrsav { k } => {
                 self.sleeping = Some(k);
@@ -367,10 +375,14 @@ impl Dspic {
                 }
             }
             Bootswp => {}
-            CtxtswpLit { k } => self.ctxtswp(k as usize),
+            CtxtswpLit { k } => {
+                self.ctxtswp(k as usize);
+                *cyc = 2;
+            }
             CtxtswpW { wn } => {
                 let k = (self.w(wn) & 7) as usize;
                 self.ctxtswp(k);
+                *cyc = 2;
             }
             MovpagLit { p, k } => self.movpag(p, k),
             MovpagW { p, wn } => {
@@ -440,8 +452,8 @@ impl Dspic {
                     2 => i64::from(a as i16) * i64::from(sv),
                     _ => i64::from(a as i16) * i64::from(sv as i16),
                 };
+                // MUL.xx to an accumulator: the product is stored; OA/SA are not changed
                 self.acc[acc as usize] = if self.corcon & CC_IF != 0 { p } else { p << 1 };
-                self.acc_flags_after(acc, false);
             }
             MulF { b, f } => {
                 let v = self.rd_file(f, b);
@@ -472,8 +484,8 @@ impl Dspic {
                     _ => {}
                 }
             }
-            Div { signed, double, wm, wn, two } => self.divide(signed, double, wm, wn, two),
-            Divf { wm, wn, two } => self.divf(wm, wn, two),
+            Div { signed, double, wm, wn, .. } => self.divide(signed, double, wm, wn),
+            Divf { wm, wn, .. } => self.divf(wm, wn),
             Ff1 { left, s, wd } => {
                 let v = self.read_ea(s, false);
                 let r = if v == 0 {
@@ -632,8 +644,7 @@ impl Dspic {
 
     fn do_start(&mut self, k: u16, pc: u32, off: i32) {
         if self.dl_level >= 4 {
-            self.mem[0x8C4 + 1] |= 0; // soft trap: DOOVR (INTCON3 bit 4)
-            self.mem[0x8C4] |= 0x10;
+            self.mem[INTCON3] |= 0x10; // soft trap: DOOVR (INTCON3 bit 4)
             self.trap_pending = Some(Trap::Soft);
             return;
         }
@@ -769,7 +780,7 @@ impl Dspic {
         }
     }
 
-    fn divide(&mut self, signed: bool, double: bool, wm: u8, wn: u8, two: bool) {
+    fn divide(&mut self, signed: bool, double: bool, wm: u8, wn: u8) {
         if self.repeat_iter > 0 && self.ra {
             // the divide is done in the first pass; the remaining passes of the REPEAT do nothing
             return;
@@ -800,21 +811,17 @@ impl Dspic {
             q = qq as u16;
             r = rr as u16;
         }
-        if two {
-            // DIV2: the dividend registers are preserved; quotient to W0, remainder to W1 as DIV does
-            self.w[0] = q;
-            self.w[1] = r;
-        } else {
-            self.w[0] = q;
-            self.w[1] = r;
-        }
+        // DIV and DIV2 alike: quotient to W0, remainder to W1 (DIV2 only keeps the dividend registers, which this
+        // model never writes anyway)
+        self.w[0] = q;
+        self.w[1] = r;
         self.set_flag(Z, r == 0);
         self.set_flag(N, if signed { r & 0x8000 != 0 } else { false });
         self.set_flag(OV, ov);
         self.set_flag(C, false);
     }
 
-    fn divf(&mut self, wm: u8, wn: u8, two: bool) {
+    fn divf(&mut self, wm: u8, wn: u8) {
         if self.repeat_iter > 0 && self.ra {
             return;
         }
@@ -827,10 +834,9 @@ impl Dspic {
         let dividend = i64::from(self.w(wm) as i16) << 16;
         let q = dividend / i64::from(divisor);
         let r = dividend % i64::from(divisor);
-        let _ = two;
         let ov = !(-32768..=32767).contains(&q);
         self.w[0] = q as u16;
-        self.w[1] = (r >> 0) as u16;
+        self.w[1] = r as u16;
         self.set_flag(Z, self.w[1] == 0);
         self.set_flag(N, self.w[1] & 0x8000 != 0);
         self.set_flag(OV, ov);
@@ -862,21 +868,22 @@ impl Dspic {
         self.set_flag(C, false);
     }
 
+    /// CTXTSWP: a context 0..=4 becomes the active one and is recorded as the manual context (`MCTXI`); any other
+    /// number is a NOP (DS70000157G). Both CCTXI and MCTXI show it (MDB reads CTXTSTAT = 0x0101 after `ctxtswp #1`).
     fn ctxtswp(&mut self, k: usize) {
-        if k > 4 || k == self.ctx {
+        if k > 4 {
             return;
         }
-        let w15 = self.w[15];
-        let cur = self.w;
-        self.alt[self.ctx] = cur;
-        self.w = self.alt[k];
-        self.w[15] = w15; // W15 is not part of an alternate array
-        self.ctx = k;
+        self.switch_context(k);
         self.mem[reg::CTXTSTAT] = (self.mem[reg::CTXTSTAT] & 0xF8) | k as u8;
-        self.mem[reg::CTXTSTAT + 1] = (self.mem[reg::CTXTSTAT + 1] & 0xF8) | 0;
     }
 
-    pub(crate) fn context_return(&mut self) {}
+    /// RETFIE, after the priority level came back from the stack: the context assigned to that level, or with none
+    /// assigned the one CTXTSWP last selected (`MCTXI`), which is the default set unless the program switched by hand.
+    pub(crate) fn context_return(&mut self) {
+        let k = self.context_for_ipl(self.ipl()).unwrap_or(usize::from(self.mem[reg::CTXTSTAT] & 7));
+        self.switch_context(k);
+    }
 
     fn exception_pending(&self) -> bool {
         self.trap_pending.is_some() || self.irq_ready().is_some()
