@@ -85,11 +85,12 @@ Not all peripheral timing has been measured on silicon, and analogue behaviour i
 * [`docs/FACTS-SIM.md`](docs/FACTS-SIM.md) — modelled behaviour, assumptions and MDB differences
 * [`docs/DEVICE-FORMAT.md`](docs/DEVICE-FORMAT.md) — device description format
 * [`docs/DAP.md`](docs/DAP.md) — editor debugging
+* [`docs/APP-PROBLEMS.md`](docs/APP-PROBLEMS.md) — open problems found in the 2026-11-29 review (dsPIC33 core, peripherals, timing, window)
 
 ## Layout
 
 ```
-crates/picsim      simulation library (PIC16 and PIC18 cores, peripherals)
+crates/picsim      simulation library (PIC16, PIC18 and dsPIC33 cores, peripherals)
 crates/devdesc     device description reader
 tools/picsim       basil-sim and basil-sim-dap
 tools/picsim-gui   pic-sim
