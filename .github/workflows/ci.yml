@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo build --release --workspace --locked
+      - run: cargo test --release --workspace --locked
+      - name: Install to a scratch prefix and run the installed simulator
+        shell: bash
+        run: |
+          python scripts/install-local.py --prefix "$RUNNER_TEMP/prefix"
+          "$RUNNER_TEMP/prefix/bin/basil-sim" --version
+      - name: Package a release
+        run: python scripts/package-release.py

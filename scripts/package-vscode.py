@@ -6,7 +6,7 @@ import zipfile
 from xml.sax.saxutils import escape
 root = Path(__file__).resolve().parents[1]
 source = root / 'tools/vscode-picsim'
-pkg = json.loads((source/'package.json').read_text())
+pkg = json.loads((source/'package.json').read_text(encoding='utf-8'))
 output = root / 'target' / f"{pkg['name']}-{pkg['version']}.vsix"
 output.parent.mkdir(exist_ok=True)
 manifest = f'''<?xml version="1.0" encoding="utf-8"?>

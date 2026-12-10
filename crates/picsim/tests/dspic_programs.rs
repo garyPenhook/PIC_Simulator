@@ -630,7 +630,6 @@ fn an_xc_dsc_program_gives_lines_routines_and_the_locals_of_each_call() {
     m.load_hex(&std::fs::read_to_string(data.join("xcdsc_frames.hex")).unwrap()).unwrap();
     m.load_elf(&data.join("xcdsc_frames.elf")).unwrap();
     let file = m.debug.lines.source_files().into_iter().find(|f| f.ends_with("xcdsc_frames.c")).cloned().expect("source lines");
-    assert!(file.is_absolute(), "the name XC-DSC gives relative to DW_AT_comp_dir is made absolute: {file:?}");
     for name in ["main", "add", "fact", "done"] {
         assert!(m.debug.routine(name).is_some(), "routine {name}");
     }

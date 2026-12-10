@@ -4,7 +4,7 @@ PicSim simulates 8-bit Microchip **PIC16 and PIC18** microcontrollers and the 16
 counts instruction cycles, models the on-chip peripherals, and gives you a graphical debugger, a command-line runner for
 scripted tests and benchmarks, and editor debugging through the **Debug Adapter Protocol** (VS Code).
 
-It is written in Rust and runs on Linux. Simulated time is independent of host speed: a program that waits one simulated
+It is written in Rust and is developed and tested on Linux. Simulated time is independent of host speed: a program that waits one simulated
 second can finish in milliseconds, or be paced to real time.
 
 ## Programs
@@ -57,8 +57,10 @@ cargo build --release --workspace
 python3 scripts/install-local.py            # binaries, devices and manual under ~/.local (or pass --prefix)
 ```
 
-Keep the `devices/` folder beside the binaries when running them in place. Release archives, the manual and the VS Code
-extension are produced by `python3 scripts/package-release.py` (see [`docs/RELEASE-0.2.19.md`](docs/RELEASE-0.2.19.md)).
+On Windows, run the scripts with `python` if there is no `python3` command.
+
+Keep the `devices/` folder beside the binaries when running them in place. A release archive for the machine it runs on, the manual
+and the VS Code extension are produced by `python3 scripts/package-release.py` (see [`docs/RELEASE-0.2.19.md`](docs/RELEASE-0.2.19.md)).
 
 ## Quick start
 

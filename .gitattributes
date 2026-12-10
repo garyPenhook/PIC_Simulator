@@ -1,0 +1,2 @@
+# Check every file out byte for byte: some test fixtures are CRLF and the rest are LF.
+* -text

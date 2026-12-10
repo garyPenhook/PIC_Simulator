@@ -4,9 +4,11 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+EXE = '.exe' if sys.platform == 'win32' else ''
 
 
 def copy_atomic(source, destination, mode):
@@ -16,7 +18,10 @@ def copy_atomic(source, destination, mode):
         with os.fdopen(fd, 'wb') as output, source.open('rb') as input_file:
             shutil.copyfileobj(input_file, output)
         os.chmod(temporary, mode)
-        os.replace(temporary, destination)
+        try:
+            os.replace(temporary, destination)
+        except PermissionError:
+            raise SystemExit(f'Cannot replace {destination}; close PicSim and any debugging session, then run again')
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -27,7 +32,7 @@ def main():
     parser.add_argument('--prefix', type=Path, default=Path.home() / '.local')
     args = parser.parse_args()
     prefix = args.prefix.expanduser().resolve()
-    binaries = [ROOT / 'target/release' / name for name in ('basil-sim', 'pic-sim', 'basil-sim-dap')]
+    binaries = [ROOT / 'target/release' / (name + EXE) for name in ('basil-sim', 'pic-sim', 'basil-sim-dap')]
     devices = sorted((ROOT / 'devices').glob('*.toml'))
     documentation = [ROOT / 'docs' / name for name in ('PicSim_Manual.pdf', 'MANUAL.md', 'DAP.md', 'FACTS-SIM.md')]
     for source in binaries + devices + documentation:

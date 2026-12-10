@@ -127,6 +127,22 @@ fn unix_path(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// `p` made canonical, or `p` itself when it cannot be.
+fn canonical(p: PathBuf) -> PathBuf {
+    match std::fs::canonicalize(&p) {
+        Ok(c) => plain_drive(c),
+        Err(_) => p,
+    }
+}
+
+/// Windows canonicalizes `C:\x` to `\\?\C:\x`, which an editor does not take for the same file: the prefix goes.
+fn plain_drive(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if s.as_bytes().get(1) == Some(&b':') => PathBuf::from(s),
+        _ => p,
+    }
+}
+
 /// The file in `dir` whose name is `name` in any case.
 fn find_nocase(dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
@@ -135,13 +151,17 @@ fn find_nocase(dir: &Path, name: &str) -> Option<PathBuf> {
 /// Where the source named in the COFF file is on this machine: the recorded path, else its file name beside the COFF file
 /// (the project may have moved, or the compiler may have run under Wine with a drive of its own).
 fn locate(recorded: &str, dir: &Path) -> PathBuf {
+    // On Windows the recorded path is a native one: its drive matters.
+    if cfg!(windows) && Path::new(recorded).is_file() {
+        return canonical(PathBuf::from(recorded));
+    }
     let p = unix_path(recorded);
     if p.is_file() {
-        return std::fs::canonicalize(&p).unwrap_or(p);
+        return canonical(p);
     }
     let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match find_nocase(dir, &base) {
-        Some(f) => std::fs::canonicalize(&f).unwrap_or(f),
+        Some(f) => canonical(f),
         None => p,
     }
 }
@@ -395,4 +415,17 @@ pub fn device_of_listing(program: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_verbatim_prefix_goes_from_a_drive_path_only() {
+        assert_eq!(plain_drive(PathBuf::from(r"\\?\C:\p\main.bas")), PathBuf::from(r"C:\p\main.bas"));
+        for kept in [r"\\?\UNC\host\share\main.bas", "/p/main.bas"] {
+            assert_eq!(plain_drive(PathBuf::from(kept)), PathBuf::from(kept));
+        }
+    }
 }

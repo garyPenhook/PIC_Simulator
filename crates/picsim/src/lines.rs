@@ -39,15 +39,8 @@ impl LineMap {
             while let Some((hdr, row)) = rows.next_row().map_err(|e| e.to_string())? {
                 if local.is_empty() {
                     local = file_list(hdr);
-                    // a name relative to the compilation directory (XC-DSC writes `prog.c`): made absolute with it, so
-                    // it is the same path a debugger client or the window gives for the file
                     if let Some(d) = dirs.get(&off) {
-                        // (only where the file is there: an ELF built elsewhere keeps its relative names)
-                        for f in local.iter_mut().filter(|f| !f.as_os_str().is_empty() && f.is_relative()) {
-                            if d.join(&*f).is_file() {
-                                *f = d.join(&*f);
-                            }
-                        }
+                        make_absolute(&mut local, d);
                     }
                 }
                 let line = row.line().map_or(0, |l| l.get() as u32);
@@ -124,6 +117,17 @@ impl LineMap {
 /// compilers generate (`.s`, `.S`, `.asm`) and the include files are not.
 fn is_source(file: &std::path::Path) -> bool {
     file.extension().is_some_and(|e| ["bas", "c", "h"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Names relative to the compilation directory `dir` (XC-DSC writes `prog.c`) are made absolute with it, so that each is
+/// the same path a debugger client or the window gives for the file. Only where the file is there: an ELF built
+/// elsewhere keeps its relative names.
+fn make_absolute(files: &mut [PathBuf], dir: &std::path::Path) {
+    for f in files.iter_mut().filter(|f| !f.as_os_str().is_empty() && f.is_relative()) {
+        if dir.join(&*f).is_file() {
+            *f = dir.join(&*f);
+        }
+    }
 }
 
 /// The compilation directory (`DW_AT_comp_dir`) of each unit, by the offset of its line program (`DW_AT_stmt_list`).
@@ -211,4 +215,30 @@ pub fn program_hex(path: &std::path::Path) -> Result<PathBuf, String> {
         .into_iter()
         .find(|h| h.is_file())
         .ok_or_else(|| format!("no .hex beside {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_name_is_made_absolute_only_where_the_file_is() {
+        let dir = std::env::temp_dir().join(format!("picsim-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.c"), "").unwrap();
+        let mut files = [PathBuf::new(), PathBuf::from("here.c"), PathBuf::from("gone.c")];
+        make_absolute(&mut files, &dir);
+        let want = [PathBuf::new(), dir.join("here.c"), PathBuf::from("gone.c")];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, want);
+    }
+
+    /// XC-DSC's padded DWARF gives the directory the fixture was built in (a Unix path: not absolute on Windows).
+    #[cfg(unix)]
+    #[test]
+    fn the_compilation_directory_of_an_xc_dsc_elf_is_read() {
+        let bytes = include_bytes!("../tests/data/xcdsc_frames.elf");
+        let dirs = comp_dirs(bytes, &object::File::parse(&bytes[..]).unwrap());
+        assert!(!dirs.is_empty() && dirs.values().all(|d| d.ends_with("tests/data")), "{dirs:?}");
+    }
 }
