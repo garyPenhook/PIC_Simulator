@@ -4,7 +4,7 @@ PicSim simulates 8-bit Microchip **PIC16 and PIC18** microcontrollers and the 16
 counts instruction cycles, models the on-chip peripherals, and gives you a graphical debugger, a command-line runner for
 scripted tests and benchmarks, and editor debugging through the **Debug Adapter Protocol** (VS Code).
 
-It is written in Rust and is developed and tested on Linux. Simulated time is independent of host speed: a program that waits one simulated
+It is written in Rust, is developed on Linux, and is built and tested on Linux, Windows and macOS. Simulated time is independent of host speed: a program that waits one simulated
 second can finish in milliseconds, or be paced to real time.
 
 ## Programs
