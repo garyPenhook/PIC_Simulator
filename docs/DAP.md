@@ -38,7 +38,8 @@ resolves relative launch paths. Without `device`, a device-tagged ELF is require
 basil and XC8 ELFs for the PIC16/PIC18, and XC-DSC or basil ELFs for the dsPIC33CK64MC105
 (`device` `DSPIC33CK64MC105` otherwise). An XC-DSC program built with `-g` gets C line
 breakpoints, line stepping, variables (with the locals of each call) and data
-breakpoints; see the manual, section 10.
+breakpoints; see the manual, section 10. A C program built with cpic (PIC16, PIC18
+or dsPIC33) gets C line breakpoints, stepping and typed variables with no extra options.
 
 A program from a compiler that writes a COFF file (`prog.cof` beside the HEX) launches the same way: `program` names the HEX, `device`
 may be left out when `prog.pbe` or the `LIST P =` line of `prog.asm` names the part, and the BASIC source is found where the COFF file

@@ -130,6 +130,8 @@ Rules for finding the files:
 
 **The halt address.** basil places a label `__halt` where the program ends. `basil-sim` runs *until* that address by default, and the window stops there and reports it. A program that never ends (a `While True` main loop) never reaches `__halt`; it runs until `--max-cycles` or until you press Pause.
 
+**C programs from cpic.** A program built with cpic is debugged the same way, on a PIC16, PIC18 or dsPIC33, with either assembler: load the `.hex` or the `.elf` cpic writes. There are no extra options. The Source pane shows the `.c` and `.h` files, and the Variables tab and Watch show each variable with its C type, except that plain `char` shows as `unsigned char`, a `typedef` name is not kept and a pointer shows as a number. A local of a routine cpic inlined is listed with the globals as `routine.name`. Build with `-O0` when a variable has been optimised away.
+
 ## C programs from XC8
 
 A program built with MPLAB XC8 loads and runs like any other: the simulator executes the `.hex`. Build with `-g` to get the debug information in the `.elf`:

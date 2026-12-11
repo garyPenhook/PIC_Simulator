@@ -1,5 +1,5 @@
-//! Routines and typed variables from the debug unit `basil -g` appends to the ELF (see `src/dwarf.rs` in the compiler)
-//! or that MPLAB XC8 writes for each C file (`xc8-cc -g`),
+//! Routines and typed variables from the debug unit `basil -g` or `cpic` appends to the ELF (see `dwarf.rs` in either
+//! compiler) or that MPLAB XC8 writes for each C file (`xc8-cc -g`),
 //! together with the line table of `lines.rs`. The simulator front ends use it to show variables by name and type,
 //! the routine the PC is in, and a call stack with source lines.
 
@@ -152,6 +152,17 @@ impl DebugInfo {
                 info.rom.push((s.address() as u32, (s.address() + s.size()) as u32));
             }
         }
+        // `pic-as` writes units of its own for the assembly `cpic` generates, named after the C files and holding the constant
+        // tables under their assembly names: in a program of `cpic`'s, only its own unit is read.
+        let mut cpic = false;
+        let mut units = dwarf.units();
+        while let Some(h) = units.next().map_err(|e| e.to_string())? {
+            let unit = dwarf.unit(h).map_err(|e| e.to_string())?;
+            let mut entries = unit.entries();
+            if let Some(root) = entries.next_dfs().map_err(|e| e.to_string())? {
+                cpic |= root.attr_value(gimli::DW_AT_producer).and_then(|v| dwarf.attr_string(&unit, v).ok()).is_some_and(|s| s.slice() == b"cpic");
+            }
+        }
         let mut units = dwarf.units();
         while let Some(h) = units.next().map_err(|e| e.to_string())? {
             let unit = dwarf.unit(h).map_err(|e| e.to_string())?;
@@ -177,7 +188,7 @@ impl DebugInfo {
                         // XC-DSC (dsPIC33) is GCC: "GNU C99 8.3.1 (XC-DSC, Microchip v4.00.00) ..."; XC16 before it the same
                         xcdsc = producer.contains("(XC-DSC") || producer.contains("(XC16");
                         let c_file = text(gimli::DW_AT_name).to_ascii_lowercase().ends_with(".c");
-                        ours = producer == "basil" || ((xc8 || xcdsc) && c_file);
+                        ours = if cpic { producer == "cpic" } else { producer == "basil" || ((xc8 || xcdsc) && c_file) };
                         if ours {
                             info.units.push(text(gimli::DW_AT_name));
                         }
