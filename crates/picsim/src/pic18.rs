@@ -1181,7 +1181,9 @@ impl Pic18 {
     /// Some interrupt flag is set with its enable bit (and PEIE for the groups after PIR0), whatever GIE says
     /// (DS40002043F 7.2.1-7.2.2 p.69).
     fn wake_irq(&self) -> bool {
-        let peie = self.m.mem[self.intcon] & 0x40 != 0;
+        // With IPEN = 0 the peripheral interrupts need PEIE (DS40001412H 9.6 p.112); with IPEN set (K22) the enable bit alone wakes.
+        let ipen_k22 = self.rcon_ipen.is_some_and(|r| self.m.mem[r] & 0x80 != 0);
+        let peie = self.m.mem[self.intcon] & 0x40 != 0 || ipen_k22;
         self.core_irq.iter().any(|&((fa, fm), (ea, em), _)| self.m.mem[fa] & fm != 0 && self.m.mem[ea] & em != 0) || self.irq.iter().enumerate().any(|(n, g)| g[0] != 0 && (n == 0 || self.vic || peie) && self.m.mem[g[0]] & self.m.mem[g[1]] != 0)
     }
 
@@ -1209,7 +1211,7 @@ impl Pic18 {
 
     /// Nothing can end this Sleep: no interrupt is enabled and the watchdog does not count.
     pub fn sleep_dead(&self) -> bool {
-        self.state == State::Sleeping && (self.p.fosc_stopped() || !(self.dma.as_ref().is_some_and(|d| d.enabled()) || self.p.scanner_active(&self.m))) && !self.core_irq.iter().any(|&(_, (ea, em), _)| self.m.mem[ea] & em != 0) && !self.irq.iter().any(|g| g[0] != 0 && self.m.mem[g[1]] != 0) && self.p.wdt_sleep_deadline(&self.m).is_none()
+        self.state == State::Sleeping && (self.p.fosc_stopped() || !(self.dma.as_ref().is_some_and(|d| d.enabled()) || self.p.scanner_active(&self.m) || self.p.mid_transfer())) && !self.core_irq.iter().any(|&(_, (ea, em), _)| self.m.mem[ea] & em != 0) && !self.irq.iter().any(|g| g[0] != 0 && self.m.mem[g[1]] != 0) && self.p.wdt_sleep_deadline(&self.m).is_none()
     }
 
     /// One step while asleep: a cycle, or a jump to the watchdog time-out when no interrupt is enabled. Wake-up by the watchdog
@@ -1226,11 +1228,16 @@ impl Pic18 {
         // pin change or the end of an EEPROM write; pin and MCLR changes are added below. Nothing else runs without Fosc
         // (`Periph::sync_asleep`). With none to come, only a write from outside (a debugger) can set a flag, which happens
         // between steps: time moves on by `IDLE_SLEEP_STEP` cycles a step.
-        // In Idle (IDLEN = 1) the peripherals keep Fosc and are looked at every cycle, as before.
+        // In Idle (IDLEN = 1) the peripherals keep Fosc: see the jump to `next_due_idle` below.
         if irq_on && (self.p.timer_in_sleep() || self.p.fosc_stopped()) {
             let ev = [self.p.next_osc_edge(&self.m, start), self.p.wdt_sleep_deadline(&self.m), self.p.next_analog(start), self.p.next_pending(start)];
             let none = if self.p.fosc_stopped() { start + IDLE_SLEEP_STEP } else { next };
             next = ev.into_iter().flatten().min().unwrap_or(none).max(next);
+        }
+        // Idle: every clock runs, so jump to the next thing a model can change (a timer overflow, a match, a stimulus edge, the
+        // watchdog) rather than stepping each cycle; a transfer under way is followed cycle by cycle (`next_due`).
+        if irq_on && !self.p.fosc_stopped() && !self.dma.as_ref().is_some_and(|d| d.enabled()) && !self.p.scanner_active(&self.m) {
+            next = self.p.next_due_idle(&self.m, start).clamp(next, start + IDLE_SLEEP_STEP);
         }
         if let Some(&(at, _)) = self.mclr_ev.get(self.mclr_next) {
             next = next.min(at.max(start + 1));

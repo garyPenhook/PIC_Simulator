@@ -281,3 +281,56 @@ fn a_breakpoint_after_sleep_stops_twice_not_every_idle_cycle() {
     assert!(m.cpu.cycles > 200, "{}", m.cpu.cycles);
     assert!(matches!(m.run(None, 100), picsim::machine::Stop::Cycles));
 }
+
+/// A peripheral interrupt wakes the K22 with PEIE clear when IPEN is set; with IPEN clear it needs PEIE (DS40001412H 9.6).
+#[test]
+fn a_peripheral_wake_needs_peie_only_without_priorities() {
+    for (rcon, peie, wakes) in [(0x00, 0x00, false), (0x00, 0x40, true), (0x80, 0x00, true)] {
+        let mut m = machine("18F45K22");
+        m.load_hex(":0400000003000000F9\n:020000040030CA\n:0100030000FC\n:00000001FF\n").unwrap();
+        for (n, v) in [("OSCCON", 0xB0), ("RCON", rcon), ("PR2", 0x20), ("T2CON", 0x04), ("PIE1", 0x02), ("INTCON", peie)] {
+            let x = a(&m, n);
+            m.cpu.write(x, v);
+        }
+        for _ in 0..200 {
+            m.cpu.step();
+        }
+        assert_eq!(!m.cpu.asleep(), wakes, "RCON {rcon:#04X} INTCON {peie:#04X}");
+    }
+}
+
+/// Idle with an interrupt enabled jumps to the next event: a long Timer2 period takes a few steps and wakes on the same cycle
+/// as the cycle-by-cycle run would (period (PR2 + 1) x prescaler).
+#[test]
+fn idle_jumps_to_the_next_timer_event() {
+    let mut m = machine("18F45K22");
+    m.load_hex(":0400000003000000F9\n:020000040030CA\n:0100030000FC\n:00000001FF\n").unwrap();
+    for (n, v) in [("OSCCON", 0xB0), ("PR2", 0xFF), ("T2CON", 0x06), ("PIE1", 0x02), ("INTCON", 0x40)] {
+        let x = a(&m, n);
+        m.cpu.write(x, v);
+    }
+    let mut steps = 0;
+    while m.cpu.asleep() || steps == 0 {
+        m.cpu.step();
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    assert!(steps < 50, "{steps} steps");
+    assert!((4096..4110).contains(&m.cpu.cycles), "{}", m.cpu.cycles);
+}
+
+/// A character still going out keeps Idle running: the run ends in Sleep only after it was sent.
+#[test]
+fn idle_does_not_end_the_run_before_a_character_is_sent() {
+    let mut m = machine("18F45K22");
+    m.load_hex(":0400000003000000F9\n:020000040030CA\n:0100030000FC\n:00000001FF\n").unwrap();
+    for (n, v) in [("OSCCON", 0xB0), ("SPBRG1", 25), ("TXSTA1", 0x24), ("RCSTA1", 0x80)] {
+        let x = a(&m, n);
+        m.cpu.write(x, v);
+    }
+    let t = a(&m, "TXREG1");
+    m.cpu.write(t, b'A');
+    assert!(matches!(m.run(None, 1_000_000), picsim::machine::Stop::Sleep));
+    assert_eq!(m.cpu.p.tx.iter().map(|t| t.2).collect::<Vec<_>>(), b"A");
+    assert!(m.cpu.cycles >= 1_000, "the 10 bits take about 1 040 cycles (BRGH, SPBRG 25), not {}", m.cpu.cycles);
+}

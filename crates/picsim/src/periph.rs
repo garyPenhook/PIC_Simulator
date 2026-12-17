@@ -1369,7 +1369,7 @@ impl Periph {
             return;
         }
         self.sync(m, now);
-        self.due = self.next_due(m, now);
+        self.due = self.next_due(m, now, false);
     }
 
     /// Bring the models to the last skipped end-of-instruction sync, if there is one.
@@ -1386,19 +1386,9 @@ impl Periph {
         self.due = 0;
     }
 
-    /// The first cycle after `now` at which some model may change what the CPU or the outside sees: a timer
-    /// overflow, compare or period match, a stimulus pin or analog change, a scheduled output edge, a watchdog
-    /// time-out. Early is always safe (it only costs a sync); `now + 1` when a model is mid-way through something
-    /// it follows cycle by cycle (a serial transfer, a conversion, a NVM write, the CRC, a CLC, the CWG, a board).
-    fn next_due(&self, m: &DataMem, now: u64) -> u64 {
-        let soon = now + 1;
-        if self.sleeping
-            || self.reset_req.is_some()
-            || !self.board.is_empty()
-            || self.pwmqs.iter().any(|p| p.enabled(m))
-            || self.clc_active(m)
-            || self.cwg.as_ref().is_some_and(|c| c.en(m))
-            || self.uarts.iter().any(Uart::busy)
+    /// A serial transfer, a conversion, a NVM write or a CRC run is under way.
+    pub fn mid_transfer(&self) -> bool {
+        self.uarts.iter().any(Uart::busy)
             || self.quarts.iter().any(QUart::busy)
             || self.spis.iter().any(Spi::busy)
             || self.mssps.iter().any(Mssp::busy)
@@ -1408,6 +1398,27 @@ impl Periph {
             || self.nvmq.as_ref().is_some_and(NvmQ::busy)
             || self.crc.as_ref().is_some_and(Crc::busy)
             || self.crcq.as_ref().is_some_and(crcq::CrcQ::busy)
+    }
+
+    /// The next cycle after `now` at which something may change while the CPU idles (Idle keeps every clock running):
+    /// `now + 1` when a transfer is under way, `u64::MAX` when nothing is due.
+    pub fn next_due_idle(&self, m: &DataMem, now: u64) -> u64 {
+        self.next_due(m, now, true)
+    }
+
+    /// The first cycle after `now` at which some model may change what the CPU or the outside sees: a timer
+    /// overflow, compare or period match, a stimulus pin or analog change, a scheduled output edge, a watchdog
+    /// time-out. Early is always safe (it only costs a sync); `now + 1` when a model is mid-way through something
+    /// it follows cycle by cycle (a serial transfer, a conversion, a NVM write, the CRC, a CLC, the CWG, a board).
+    fn next_due(&self, m: &DataMem, now: u64, idle: bool) -> u64 {
+        let soon = now + 1;
+        if (self.sleeping && !idle)
+            || self.reset_req.is_some()
+            || !self.board.is_empty()
+            || self.pwmqs.iter().any(|p| p.enabled(m))
+            || self.clc_active(m)
+            || self.cwg.as_ref().is_some_and(|c| c.en(m))
+            || self.mid_transfer()
         {
             return soon;
         }

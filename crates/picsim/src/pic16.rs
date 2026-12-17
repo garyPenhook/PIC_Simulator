@@ -3005,7 +3005,7 @@ impl Pic16 {
         }
         if self.idle {
             // any peripheral may still raise a flag: dead only with no interrupt enabled
-            return self.irq.iter().all(|&(_, e)| self.mem[e] == 0);
+            return self.irq.iter().all(|&(_, e)| self.mem[e] == 0) && !self.uarts.iter().any(Uart::busy) && !self.mssps.iter().any(Mssp::busy) && !self.adc.as_ref().is_some_and(Adc::busy);
         }
         self.drive.next_after(self.cycles).is_none() && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
     }
@@ -3018,6 +3018,11 @@ impl Pic16 {
     /// The watchdog is on in Sleep (WDTE = 3, or 1 with SEN): it will wake the part.
     fn wdt_counts_in_sleep(&self) -> bool {
         self.wdt.as_ref().is_some_and(|w| w.on_sleep(self.mem[w.con0]))
+    }
+
+    /// Some interrupt enable bit (PIE) is set.
+    fn enabled_irq_any(&self) -> bool {
+        self.irq.iter().any(|&(_, e)| self.mem[e] != 0)
     }
 
     /// A PIE & PIR bit pair is set (the wake-up condition; GIE and PEIE do not matter, 12.7 p.113).
@@ -3049,7 +3054,7 @@ impl Pic16 {
         self.owed = None;
         self.sync_timers();
         self.wdt_tick();
-        self.due = if self.lazy { self.next_due() } else { 0 };
+        self.due = if self.lazy { self.next_due(false) } else { 0 };
     }
 
     /// Bring the models to the last skipped end-of-instruction sync, if there is one.
@@ -3074,10 +3079,10 @@ impl Pic16 {
     /// compare or period match, the end of a PWM pulse, a stimulus pin change, the end of an EEPROM write, a watchdog
     /// time-out. Early is always safe (it only costs a sync); the next cycle while a model is mid-way through something it
     /// follows cycle by cycle (a serial transfer, a conversion, the CLB, a board).
-    fn next_due(&self) -> u64 {
+    fn next_due(&self, idle: bool) -> u64 {
         let now = self.cycles;
         let soon = now + 1;
-        if self.sleeping
+        if (self.sleeping && !idle)
             || self.reset_req.is_some()
             || self.stk_fault.is_some()
             || self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > now))
@@ -3234,7 +3239,9 @@ impl Pic16 {
                 self.no_irq = true; // the instruction after SLEEP runs first
             } else if self.idle {
                 // The peripherals run, a cycle at a time. The watchdog is not ticked: a time-out wakes instead of resetting.
-                self.cycles += 1;
+                // With `lazy` it jumps to the next cycle a model may change something (`next_due`).
+                let adv = if self.lazy && self.enabled_irq_any() { self.next_due(true).saturating_sub(self.cycles).clamp(1, 1 << 16) } else { 1 };
+                self.cycles += adv;
                 self.sync_timers();
                 return 1;
             } else {
