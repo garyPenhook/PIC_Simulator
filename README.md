@@ -60,7 +60,7 @@ python3 scripts/install-local.py            # binaries, devices and manual under
 On Windows, run the scripts with `python` if there is no `python3` command.
 
 Keep the `devices/` folder beside the binaries when running them in place. A release archive for the machine it runs on, the manual
-and the VS Code extension are produced by `python3 scripts/package-release.py` (see [`docs/RELEASE-0.2.20.md`](docs/RELEASE-0.2.20.md)).
+and the VS Code extension are produced by `python3 scripts/package-release.py` (see [`docs/RELEASE-0.2.21.md`](docs/RELEASE-0.2.21.md)).
 
 ## Quick start
 
