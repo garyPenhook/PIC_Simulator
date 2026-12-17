@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::periph::adc::Adc;
 use crate::periph::ccp16::{self, Ccp16};
 use crate::periph::{pwm16::Pwm16, pwmq::PwmQ};
+use crate::periph::cmp::{self, Cmp};
 use crate::periph::clb::{self, Clb};
 use crate::periph::nvm16::Nvm16;
 use crate::periph::uart::{self, Uart};
@@ -331,6 +332,12 @@ pub struct Pic16 {
     ccps: Vec<Ccp16>,
     pwms: Vec<Pwm16>,
     pwm_sleep_last: u64,
+    /// Comparators C1/C2 (PIC16F131xx, 132xx, 171xx; `periph/cmp.rs`), per address the comparator and register, CMOUT, and the
+    /// voltages the stimulus puts on the pins (cycle, port letter, bit, volts).
+    cmps: Vec<Cmp>,
+    cmp_reg: Vec<Option<(u8, u8)>>,
+    a_cmout: Option<usize>,
+    analog: Vec<(u64, u8, u8, f64)>,
     pwmqs: Vec<PwmQ>,
     pwm_reg: Vec<Option<(u8, u8)>>, // instance, subregister (10-bit first, then 16-bit)
     ccptmrs: Option<usize>,
@@ -513,7 +520,7 @@ impl Pic16 {
             wdt_simple: false,
             wdt_reg: vec![false; MEM],
             ccps: Vec::new(),
-            pwms: Vec::new(), pwm_sleep_last: 0, pwmqs: Vec::new(), pwm_reg: vec![None; MEM],
+            pwms: Vec::new(), pwm_sleep_last: 0, cmps: Vec::new(), cmp_reg: vec![None; MEM], a_cmout: None, analog: Vec::new(), pwmqs: Vec::new(), pwm_reg: vec![None; MEM],
             ccptmrs: None,
             ccp_con: vec![None; MEM],
             ccp_data: vec![false; MEM],
@@ -726,6 +733,25 @@ impl Pic16 {
                     p.i2c_pps.push((n, c, d, codes));
                 }
                 p.mssps.push(q);
+            }
+        }
+        // Comparators of the families whose CMxNCH/CMxPCH select tables the pin map below follows (DS40002519D, DS40002686B,
+        // DS40002343F); the PIC16F180xx and 183xx have other registers and stay unmodelled.
+        if ["PIC16F131", "PIC16F132", "PIC16F171"].iter().any(|f| name.starts_with(f)) {
+            for n in 1..=2u8 {
+                if let Some(mut c) = Cmp::find(dev, n) && [c.con0, c.con1, c.nch, c.pch].iter().all(|&a| a < MEM) {
+                    c.sig = 0x18 + n; // C1OUT 0x19, C2OUT 0x1A in the RxyPPS table
+                    let i = p.cmps.len() as u8;
+                    for (sub, a) in [c.con0, c.con1, c.nch, c.pch].into_iter().enumerate() {
+                        p.core[a] = true;
+                        p.cmp_reg[a] = Some((i, sub as u8));
+                    }
+                    p.cmps.push(c);
+                }
+            }
+            if !p.cmps.is_empty() && let Some(a) = addr("CMOUT").filter(|&a| a < MEM) {
+                p.core[a] = true;
+                p.a_cmout = Some(a);
             }
         }
         if let Some(a) = dev.find_sfr("FVRCON").map(|s| s.addr as usize).filter(|&a| a < MEM) {
@@ -1247,6 +1273,23 @@ impl Pic16 {
                         self.notes.insert("FVR start-up time is not modelled; FVRRDY is set at once".into());
                     }
                     self.mem[a] = v & !0x40 | if self.fvr_always { 0x40 } else { (v >> 1) & 0x40 };
+                    self.cmp_refresh();
+                } else if let Some((i, sub)) = self.cmp_reg[a] {
+                    self.sync_cmps();
+                    let v = v & self.implemented[a];
+                    let c = &self.cmps[usize::from(i)];
+                    self.mem[a] = match sub {
+                        0 => v & 0x97 | self.mem[a] & 0x40, // EN, POL, SP, HYS, SYNC; OUT is read only
+                        1 => v & 0x03,
+                        _ => v & 7,
+                    };
+                    if sub == 0 && v & 1 != 0 {
+                        self.notes.insert(format!("C{} SYNC (output latched on the Timer1 clock) is not modelled; the output is asynchronous", c.n));
+                    }
+                    self.cmp_update(usize::from(i), self.cycles);
+                    self.publish_pins();
+                } else if Some(a) == self.a_cmout {
+                    // read only: the mirror of the OUT bits
                 } else if self.adc.as_ref().is_some_and(|x| x.con == a) {
                     self.sync_adc();
                     let (now, v) = (self.cycles, v & self.implemented[a]);
@@ -1303,6 +1346,11 @@ impl Pic16 {
                 }
             }
         }
+        if let Tgt::Mem(a) = t
+            && self.cmps.iter().any(|c| c.md.is_some_and(|(x, _)| x == a))
+        {
+            self.cmp_refresh(); // CMxMD switches the comparator off or on
+        }
         if let Tgt::Mem(a) = t {
             if self.pps_reg[a] || self.port_reg[a].is_some() || self.uart_reg[a].is_some()
                 || self.ports.iter().any(|p| a == p.tris || p.ansel == Some(a) || p.wpu == Some(a) || p.odcon == Some(a)) {
@@ -1333,6 +1381,7 @@ impl Pic16 {
             let level = self.ccps.iter().find(|c| code != 0 && c.code == code).map(|c| c.out)
                 .or_else(|| self.pwms.iter().find(|p| p.code == code).map(|p| p.output(&self.mem)))
                 .or_else(|| self.pwmqs.iter().find_map(|p| p.output(code)))
+                .or_else(|| self.cmps.iter().find(|c| code != 0 && c.sig == code).map(|c| c.out))
                 .or_else(|| self.clb_pin_level(code))
                 .or_else(|| self.uart_pins.iter().enumerate().find(|(_, p)| p.1 != 0 && p.1 == code)
                     .and_then(|(k, _)| self.uarts[k].tx_level(&self.mem, t).map(|_| true)));
@@ -1666,7 +1715,7 @@ impl Pic16 {
         }
         let v = v & self.implemented[a];
         self.mem[a] = v;
-        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
+        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && !self.cmps.iter().any(|c| c.sig == v) && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
             self.notes.insert("this RxyPPS output source is not modelled on PIC16 parts; the pin shows its latch".into());
         }
     }
@@ -1762,6 +1811,7 @@ impl Pic16 {
         self.sync_nvm();
         self.sync_clb();
         self.sync_pwmqs();
+        self.sync_cmps();
         self.sync_t0();
         for i in 0..self.t1.len() {
             self.sync_t1(i);
@@ -1770,6 +1820,95 @@ impl Pic16 {
             self.sync_t2(i);
         }
         self.publish_pins();
+    }
+
+    /// Voltage of a comparator input at cycle `now`: a pin as the stimulus set it (0 V until it says otherwise, `[A79]`), FVR_Buffer2.
+    fn cmp_volts(&self, src: cmp::Src, now: u64) -> f64 {
+        match src {
+            cmp::Src::Pin(l, b) => self.analog[..self.analog.partition_point(|e| e.0 <= now)].iter().rev().find(|e| e.1 == l && e.2 == b).map_or(0.0, |e| e.3),
+            cmp::Src::Fvr => self.a_fvr.map_or(0.0, |a| cmp::fvr_volts(self.mem[a])),
+            _ => 0.0,
+        }
+    }
+
+    /// The output of comparator `i` at cycle `now`, after POL: with EN = 0 the comparator gives 0 and POL is applied to that
+    /// (DS40002519D 34.2.3, 34.4).
+    fn cmp_level(&self, i: usize, now: u64) -> bool {
+        let c = &self.cmps[i];
+        let con = self.mem[c.con0];
+        let off = c.md.is_some_and(|(a, m)| self.mem[a] & m != 0);
+        let core = con & 0x80 != 0 && !off && {
+            let (p, n) = (c.positive16(self.mem[c.pch]), c.negative16(self.mem[c.nch], self.has_port(b'C')));
+            self.cmp_volts(p, now) > self.cmp_volts(n, now)
+        };
+        core != (con & 0x10 != 0)
+    }
+
+    /// Re-evaluate comparator `i` at cycle `at`: on a change OUT and CMOUT follow and CxIF is set per INTP / INTN.
+    fn cmp_update(&mut self, i: usize, at: u64) {
+        let c = &self.cmps[i];
+        let (con0, con1, flag, n) = (c.con0, c.con1, c.flag, c.n);
+        if self.mem[con0] & 0x80 != 0 {
+            let (p, q) = (c.positive16(self.mem[c.pch]), c.negative16(self.mem[c.nch], self.has_port(b'C')));
+            if p == cmp::Src::Dac || q == cmp::Src::Dac {
+                self.notes.insert(format!("C{n}: a DAC or op-amp input is not modelled; it reads 0 V"));
+            }
+        }
+        let new = self.cmp_level(i, at);
+        if new == self.cmps[i].out {
+            return;
+        }
+        self.cmps[i].out = new;
+        self.mem[con0] = self.mem[con0] & !0x40 | u8::from(new) << 6;
+        if let Some(cm) = self.a_cmout {
+            self.mem[cm] = self.mem[cm] & !(1 << (n - 1)) | u8::from(new) << (n - 1);
+        }
+        if self.mem[con1] & if new { 2 } else { 1 } != 0 {
+            self.raise_flag((flag.addr, flag.mask));
+        }
+    }
+
+    /// The stimulus changed a pin voltage between the last look and now: each distinct cycle is evaluated in order.
+    fn sync_cmps(&mut self) {
+        let now = self.cycles;
+        let mut moved = false;
+        for i in 0..self.cmps.len() {
+            let from = self.cmps[i].scan;
+            let (a, b) = (self.analog.partition_point(|e| e.0 <= from), self.analog.partition_point(|e| e.0 <= now));
+            let mut at: Vec<u64> = self.analog[a..b.max(a)].iter().map(|e| e.0).collect();
+            at.dedup();
+            let out = self.cmps[i].out;
+            for t in at {
+                self.cmp_update(i, t);
+            }
+            moved |= out != self.cmps[i].out;
+            self.cmps[i].scan = now;
+        }
+        if moved {
+            self.publish_pins();
+        }
+    }
+
+    /// A register a comparator input depends on (FVRCON) changed.
+    fn cmp_refresh(&mut self) {
+        self.sync_cmps();
+        for i in 0..self.cmps.len() {
+            self.cmp_update(i, self.cycles);
+        }
+        self.publish_pins();
+    }
+
+    pub fn has_comparators(&self) -> bool {
+        !self.cmps.is_empty()
+    }
+
+    /// Stimulus: pin `bit` of port `letter` is `volts` from cycle `at` on (comparator inputs).
+    pub fn analog_feed(&mut self, letter: u8, bit: u8, at: u64, volts: f64) -> bool {
+        if !self.has_port(letter) {
+            return false;
+        }
+        crate::drive::insert_sorted(&mut self.analog, (at, letter, bit, volts), |e| e.0);
+        true
     }
 
     fn pwm_flags_after(&mut self, flags: [crate::periph::Flag; 2], before: [bool; 2]) {
@@ -2779,6 +2918,9 @@ impl Pic16 {
         for t in &mut self.t2 {
             (t.cnt, t.pre, t.post, t.last) = (0, 0, 0, self.cycles);
         }
+        for c in &mut self.cmps {
+            (c.out, c.scan) = (false, self.cycles);
+        }
         for c in &mut self.ccps {
             (c.out, c.clear_at, c.edges, c.scan) = (false, None, 0, self.cycles);
             self.mem[c.con] &= !0x20;
@@ -3007,7 +3149,7 @@ impl Pic16 {
             // any peripheral may still raise a flag: dead only with no interrupt enabled
             return self.irq.iter().all(|&(_, e)| self.mem[e] == 0) && !self.uarts.iter().any(Uart::busy) && !self.mssps.iter().any(Mssp::busy) && !self.adc.as_ref().is_some_and(Adc::busy);
         }
-        self.drive.next_after(self.cycles).is_none() && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
+        self.drive.next_after(self.cycles).is_none() && !self.analog.iter().any(|e| e.0 > self.cycles) && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
     }
 
     /// Fosc and Fosc/4 are stopped: asleep, and not in Idle.
@@ -3104,6 +3246,9 @@ impl Pic16 {
         }
         if let Some(d) = self.nvm.as_ref().and_then(Nvm16::deadline) {
             at(d);
+        }
+        if let Some(e) = self.analog.get(self.analog.partition_point(|e| e.0 <= now)) {
+            at(e.0);
         }
         for c in &self.ccps {
             if let Some(q) = c.clear_at {
@@ -3256,13 +3401,15 @@ impl Pic16 {
                     let next = self.drive.next_after(self.cycles).unwrap_or(u64::MAX);
                     let nvm = self.nvm.as_ref().and_then(Nvm16::deadline).unwrap_or(u64::MAX);
                     let pins = self.pin_history.iter().filter_map(|h| h.back().map(|e| e.0)).filter(|&t| t > self.cycles).min().unwrap_or(u64::MAX);
-                    let d = wdt.min(next).min(nvm).min(pins);
+                    let analog = self.analog.get(self.analog.partition_point(|e| e.0 <= self.cycles)).map_or(u64::MAX, |e| e.0);
+                    let d = wdt.min(next).min(nvm).min(pins).min(analog);
                     if d != u64::MAX {
                         adv = d.saturating_sub(self.cycles).max(1);
                     }
                 }
                 self.cycles += adv;
                 self.park_timers(); // Fosc/4 does not run in Sleep
+                self.sync_cmps(); // the comparators run in Sleep (DS40002519D 34.9)
                 self.sync_nvm(); // the EEPROM write has its own timer `[A117]`
                 let mut ev = Vec::new();
                 for u in &mut self.uarts {

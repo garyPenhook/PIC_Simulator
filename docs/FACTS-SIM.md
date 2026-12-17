@@ -738,6 +738,19 @@ PIC16F183xx: `Basic_Compiler/scripts/exec-test.py --engine both --device 16F1834
 * `[A139]` **Interrupts** (29.7 p.370): CLB1IFn (PIR7) is set by a rising edge of the BLE the netlist names for it; PIE7 and the usual interrupt rules apply. DS40002686B says "if the CLB Interrupt Output is configured" (the Synthesizer): the netlist's `irq` stands for that.
 * `[A140]` **Not modelled:** a pin the CLB drives does not set IOCxF/INTF (the model sees only stimulus edges there, as for CCP outputs), and a pin level asked for at a past cycle shows the CLB output as of the last sync; the CLB as the clock, gate, capture or trigger source of Timer0/1/2/3/4, CCP1/2 and the ADC (Table 29-2 p.369), and the other way round for all but the sources in `[A134]`; the auto-configuration at start-up (CLBSU, CPUHALT, CLBSA configuration bits, 29.9); the scanner loading of the bitstream; the CLB Synthesizer's debug outputs beyond CLBDEBUG0. Tests: `tests/pic16_clb.rs` (16F13245, 16F13145).
 
+* `[A169]` PIC16 comparators C1/C2 (PIC16F131xx DS40002519D ch.34 pp.490-500, PIC16F132xx DS40002686B ch.34, PIC16F171xx DS40002343F ch.36;
+  `pic16.rs`, `periph/cmp.rs`, `tests/pic16_cmp.rs`). Registers CMxCON0 (EN 7, OUT 6 read only, POL 4, SP 2, HYS 1, SYNC 0), CMxCON1 (INTP 1,
+  INTN 0), CMxNCH, CMxPCH, CMOUT (read only). OUT = CxVP > CxVN, inverted by POL; with EN = 0 the comparator gives 0 and POL is applied
+  to that, so changing POL raises the interrupt even when disabled (34.2.3, 34.4). CxIF is set on a rising edge with INTP and a falling one
+  with INTN. Inputs: PCH 000 CxIN0+ (C1 RA0, C2 RC0), 100 DAC1OUT, 101 DAC2OUT (171xx), 110 FVR_Buffer2, 111 VSS; NCH 000 CxIN0- RA1,
+  001 CxIN1- RC1 (RA4 where the part has no PORTC), 010 RC2, 011 RC3, 101 OPA1OUT (171xx), 110 FVR_Buffer2, 111 VSS; the pins are those of
+  the 14- and 20-pin pin allocation tables (Table 3-1 and following). FVR_Buffer2 is 1.024 / 2.048 / 4.096 V for CDAFVR = 01 / 10 / 11
+  while FVREN is set. The output is C1OUT 0x19, C2OUT 0x1A in the RxyPPS table (18.2). The comparators run in Sleep (34.9): an enabled
+  CxIE wakes the part. Assumptions as `[A79]`-`[A82]`: pin voltages come from `[[analog]]` (0 V until set; ANSELx and TRISx are not looked
+  at), no offset, hysteresis or response time (the internal output is not latched with the instruction cycle), SYNC is stored and gives a
+  note, a DAC or op-amp input reads 0 V with a note. The PIC16F180xx and 183xx comparators (other registers) and the ADC auto-trigger by a
+  comparator are not modelled.
+
 ## PIC18(L)F2x/4xK22 (DS40001412H; `pic18.rs`, `periph.rs`, `periph/adc.rs`, `periph/nvm.rs`, `periph/ccp.rs`, `periph/uart.rs`)
 
 The sixteen parts PIC18(L)F23/24/25/26/43/44/45/46K22: an older PIC18 with no PPS, fixed peripheral pins and classic peripheral registers. The

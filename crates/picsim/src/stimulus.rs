@@ -586,14 +586,13 @@ impl Stimulus {
         let other = [
             ("spi", !self.spi.is_empty()),
             ("i2c", !self.i2c.is_empty()),
-            ("analog", !self.analog.is_empty()),
             ("mclr", !self.mclr.is_empty()),
         ];
         if self.clb.is_some() && !cpu.has_clb() {
             return Err(format!("{}: the part has no CLB", dev.device.name));
         }
         if let Some((n, _)) = other.iter().find(|(_, used)| *used) {
-            return Err(format!("{}: [[{n}]] is not modelled on PIC16 parts yet; only [[uart]], [[uart_device]], [[i2c_host]] (byte level), [[adc]], [[pin]]/[[port]], [[bounce]], [[clock]], [[led]] and [[oled]] are", dev.device.name));
+            return Err(format!("{}: [[{n}]] is not modelled on PIC16 parts yet; only [[uart]], [[uart_device]], [[i2c_host]] (byte level), [[adc]], [[analog]] (comparators), [[pin]]/[[port]], [[bounce]], [[clock]], [[led]] and [[oled]] are", dev.device.name));
         }
         for o in &self.board.oleds {
             if let Bus::I2c(n) = o.bus
@@ -637,6 +636,14 @@ impl Stimulus {
                 return Err(format!("{}: pins above 7 only exist on the 16-bit ports of a dsPIC33", dev.device.name));
             }
             cpu.pin_feed(letter, at, mask as u8, val as u8);
+        }
+        if !self.analog.is_empty() && !cpu.has_comparators() {
+            return Err(format!("{}: [[analog]] feeds the comparators, which this part does not model (PIC16F131xx, 132xx and 171xx do)", dev.device.name));
+        }
+        for (letter, bit, at, volts) in self.analog {
+            if !cpu.analog_feed(letter, bit, at, volts) {
+                return Err(format!("{}: no PORT{} in the simulator", dev.device.name, letter as char));
+            }
         }
         for (ch, at, v) in self.adc {
             cpu.adc_feed(ch, at, v);

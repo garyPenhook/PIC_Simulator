@@ -36,7 +36,7 @@ pub(crate) mod pwmq;
 pub(crate) mod pwm16;
 mod crcq;
 pub(crate) mod wdt;
-mod cmp;
+pub(crate) mod cmp;
 mod cwg;
 mod flash;
 mod nvm;

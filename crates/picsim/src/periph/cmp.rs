@@ -63,6 +63,32 @@ impl Cmp {
             6 => Src::Fvr, 7 => Src::Gnd, _ => Src::Open,
         }
     }
+    /// Non-inverting input on the PIC16F131xx/132xx/171xx (DS40002519D 34.11.4, DS40002343F 36.11.4): 000 CxIN0+ (C1 RA0, C2 RC0),
+    /// 100 DAC1OUT, 101 DAC2OUT (171xx only), 110 FVR_Buffer2, 111 VSS; the rest is not connected.
+    pub fn positive16(&self, pch: u8) -> Src {
+        match pch & 7 {
+            0 => Src::Pin(if self.n == 1 { b'A' } else { b'C' }, 0),
+            4 | 5 => Src::Dac,
+            6 => Src::Fvr,
+            7 => Src::Gnd,
+            _ => Src::Open,
+        }
+    }
+    /// Inverting input on the same parts (34.11.3, 36.11.3): CxIN0- RA1, CxIN1- RC1 (RA4 on the 8-pin parts), CxIN2- RC2, CxIN3- RC3,
+    /// 101 OPA1OUT on the 171xx, 110 FVR_Buffer2, 111 VSS.
+    pub fn negative16(&self, nch: u8, port_c: bool) -> Src {
+        match nch & 7 {
+            0 => Src::Pin(b'A', 1),
+            1 if port_c => Src::Pin(b'C', 1),
+            1 => Src::Pin(b'A', 4),
+            2 => Src::Pin(b'C', 2),
+            3 => Src::Pin(b'C', 3),
+            5 => Src::Dac,
+            6 => Src::Fvr,
+            7 => Src::Gnd,
+            _ => Src::Open,
+        }
+    }
     pub fn find(dev: &Device, n: u8) -> Option<Cmp> {
         let a = |s: &str| dev.find_sfr(&format!("CM{n}{s}")).map(|x| x.addr as usize);
         Some(Cmp {
@@ -73,7 +99,7 @@ impl Cmp {
             con1: a("CON1")?,
             nch: a("NCH")?,
             pch: a("PCH")?,
-            flag: Flag::find(dev, &format!("C{n}IF"))?,
+            flag: Flag::find(dev, &format!("C{n}IF")).or_else(|| Flag::find(dev, &format!("CM{n}IF")))?,
             sig: 12 + n,
             out: false,
             scan: 0,

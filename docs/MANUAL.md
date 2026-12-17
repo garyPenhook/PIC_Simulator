@@ -718,7 +718,7 @@ The simulator does not model voltages here; it returns the code you give (limite
 
 ## Analogue pin voltage: `[[analog]]`
 
-The voltage on a pin, for the comparators (PIC18-Q10 and PIC18-Q41).
+The voltage on a pin, for the comparators (PIC18-Q10, PIC18-Q41, and PIC16F131xx, 132xx and 171xx).
 
 ```toml
 [[analog]]
@@ -846,7 +846,7 @@ See section 8.
 | `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes | yes (`channel` is the AN number) |
 | `[[led]]`, `[[oled]]` | yes | yes | yes | yes | **no** |
 | `[[i2c]]`, `[[spi]]` | yes | yes | yes | **no** | **no** |
-| `[[analog]]` (comparators) | yes | yes | — | **no** | **no** |
+| `[[analog]]` (comparators) | yes | yes | — | PIC16F131xx, 132xx and 171xx (an error on any other part) | **no** |
 | `[[mclr]]` | yes | yes | yes | **no** | **no** |
 | `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) | **no** |
 
@@ -941,7 +941,7 @@ Models exist for the following; a register of anything else is plain storage tha
 | I2C host | via MSSP | yes | via MSSP | — |
 | CCP1/2 and PWM3/4 | yes | CCP1 capture, compare and PWM; standalone 16-bit PWM1–3 (see below) | CCP1 to CCP5, PWM mode only (single output) | CCP1 to CCP4 (capture, compare, standard PWM) on PIC16F131xx, 132xx, 152xx, 171xx and 183xx; standalone 10-bit PWM on 131xx, 152xx, 180x6 and 183xx; standalone two-output 16-bit PWM1/2 on 171xx and 132xx (see below) |
 | CWG1 | yes | yes, with source limits below | — | — |
-| Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | — |
+| Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | PIC16F131xx, 132xx, 171xx: C1/C2 with pin voltages from `[[analog]]`, FVR_Buffer2, POL, INTP/INTN, output on a pin through `RxyPPS`, wake from Sleep; no DAC or op-amp input, SYNC or hysteresis |
 | CLC1–CLC8 | yes | CLC1–CLC4 through CLCSELECT | — | — |
 | CLB (PIC16F131xx, 132xx) | — | — | — | yes: 32 BLEs, input edge detectors, 3-bit counter, software inputs and outputs, PPS outputs and interrupts, driven by a `[clb]` netlist in the stimulus file (section 7); the Synthesizer's bitstream is not read; no clock, gate or trigger connections to other peripherals |
 | Watchdog (windowed on Q10 and Q41) and the resets it causes | yes | yes | yes: WDTEN, SWDTEN, configuration postscaler | yes: windowed WWDT (PIC16F131xx, PIC16F132xx, PIC16F171xx) or single-register WDT (PIC16F152xx, PIC16F183xx, PIC16F180x6) |
