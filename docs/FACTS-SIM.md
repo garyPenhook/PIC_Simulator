@@ -651,6 +651,10 @@ The shared register model runs on Q10 and all six Q41 parts. `tests/wdt.rs` cove
   They stop where they are and go on from there at the wake-up: every cycle they have in hand moves later by the length of the Sleep (`Periph::thaw`). Pins keep their levels (22.4.7 p.354).
   Still running: the watchdog (`[A93]`), the comparators, the CLCs, the CWG dead band (`[A73]`: counted in Fosc, which a CS = 0 CWG does not have in Sleep, 25.4 p.389; the model does not stop it) and the data EEPROM
   write (its clock is not stated; it is not stopped). Idle (CPUDOZE IDLEN = 1, 7.3 p.71) keeps every peripheral clock running; the rest of Idle (PD/TO, WWDT wake) is as for Sleep.
+  Doze is not modelled: a write to CPUDOZE with DOZEN or DOE set gives a note and lists the register as unmodelled (DS40002214G 17.5.1, DS40002043F 7.6.2, DS40002343F 13.5.1).
+  The K22 selects Idle with OSCCON.IDLEN (DS40001412H Register 2-1, 3.1.3) and the PIC16 parts with CPUDOZE.IDLEN (DS40002343F 13.3,
+  DS40001839E 9.1.3): peripheral clocks run, and a watchdog time-out wakes the part instead of resetting it. On the PIC16 core the
+  watchdog runs in Idle in the modes it runs in Sleep (assumption, as on the PIC18; not measured).
   Assumptions: a character the stimulus sends to a UART in Sleep, or being received when SLEEP executes, is lost (no clock to sample it); an edge on a capture pin in Sleep is ignored (a Timer1 that does count in Sleep, `[A102]`, captures nothing);
   a conversion in progress at SLEEP finishes after the wake-up. A Sleep with an enabled interrupt that nothing can raise (its timer has no clock) goes on until the watchdog or the end of the run; `sleep_dead` does not look at that.
 * `[A102]` Timer0 and Timer1/3/5 on the clocks that run in Sleep (DS40002043F Table 19-1 p.296, 19.2.2-19.2.3 and 19.4 p.296-298, Table 20-2 p.306, 20.5 p.308, 20.9 p.314, OSCEN p.60, 7.4 p.71; Q41: T0CON1 p.360, Table 25-4 p.377).

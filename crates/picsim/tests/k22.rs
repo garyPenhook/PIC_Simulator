@@ -244,3 +244,40 @@ fn ccp1_pwm_drives_rc2() {
     }
     assert!(hi * 10 > n * 4 && hi * 10 < n * 6, "RC2 high {hi} of {n} samples");
 }
+
+/// The K22 selects Idle with OSCCON.IDLEN (DS40001412H Register 2-1): Timer2 goes on and wakes the part.
+#[test]
+fn osccon_idlen_selects_idle() {
+    for (idlen, wakes) in [(0x80, true), (0x00, false)] {
+        let mut m = machine("18F45K22");
+        m.load_hex(":0400000003000000F9\n:020000040030CA\n:0100030000FC\n:00000001FF\n").unwrap(); // SLEEP, NOP; WDT off
+        let at = |m: &Machine, n: &str| m.dev.find_sfr(n).unwrap().addr;
+        for (n, v) in [("OSCCON", 0x30 | idlen), ("PR2", 0x20), ("T2CON", 0x04), ("PIE1", 0x02)] {
+            let a = at(&m, n);
+            m.cpu.write(a, v);
+        }
+        for _ in 0..200 {
+            m.cpu.step();
+        }
+        let pir1 = at(&m, "PIR1");
+        assert_eq!(m.cpu.read(pir1) & 0x02 != 0, wakes, "IDLEN = {idlen:#04X}");
+    }
+}
+
+/// On the PIC18 the wake-up step leaves the PC at the instruction after SLEEP: a breakpoint there stops on arrival and at
+/// the wake-up, not on every Idle cycle between.
+#[test]
+fn a_breakpoint_after_sleep_stops_twice_not_every_idle_cycle() {
+    let mut m = machine("18F45K22");
+    m.load_hex(":0400000003000000F9\n:020000040030CA\n:0100030000FC\n:00000001FF\n").unwrap(); // SLEEP, NOP; WDT off
+    for (n, v) in [("OSCCON", 0xB0), ("PR2", 0xFF), ("T2CON", 0x04), ("PIE1", 0x02), ("INTCON", 0x40)] {
+        let x = a(&m, n);
+        m.cpu.write(x, v);
+    }
+    m.breakpoints.push(2);
+    assert!(matches!(m.run(None, 10_000), picsim::machine::Stop::Breakpoint(2)));
+    assert!(m.cpu.cycles < 5);
+    assert!(matches!(m.run(None, 10_000), picsim::machine::Stop::Breakpoint(2)));
+    assert!(m.cpu.cycles > 200, "{}", m.cpu.cycles);
+    assert!(matches!(m.run(None, 100), picsim::machine::Stop::Cycles));
+}

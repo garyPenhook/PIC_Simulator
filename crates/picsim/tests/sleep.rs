@@ -126,3 +126,19 @@ fn uart_transmitter_waits_for_the_wake_up() {
     let done = m.cpu.cycles - woke;
     assert!((140..=162).contains(&done), "the character ended {done} cycles after waking");
 }
+
+/// Selecting Idle is modelled; Doze is not, so DOZEN and DOE are still reported.
+#[test]
+fn cpudoze_is_reported_only_for_doze() {
+    let mut m = machine(OFF);
+    w(&mut m, "CPUDOZE", 0x80 | 0x20 | 0x07); // IDLEN, ROI and a ratio: none of them starts Doze
+    assert_eq!(r(&mut m, "CPUDOZE"), 0xA7);
+    assert!(m.cpu.m.unmodelled.is_empty(), "{:?}", m.cpu.m.unmodelled);
+    assert!(!m.cpu.notes.iter().any(|n| n.contains("Doze")));
+    for bit in [0x40, 0x10] {
+        let mut m = machine(OFF);
+        w(&mut m, "CPUDOZE", bit);
+        assert!(m.cpu.m.unmodelled.contains("CPUDOZE"), "{bit:#04X}");
+        assert!(m.cpu.notes.iter().any(|n| n.contains("Doze")), "{bit:#04X}");
+    }
+}

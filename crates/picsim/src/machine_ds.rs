@@ -203,6 +203,7 @@ impl MachineDs {
         let halt = self.syms.get("__halt").copied();
         for _ in 0..budget {
             let before = self.cpu.call_depth;
+            let was_asleep = self.cpu.asleep();
             if let Some(stop) = self.step() {
                 return Some(Some(stop));
             }
@@ -215,6 +216,9 @@ impl MachineDs {
             let pc = self.cpu.pc;
             if Some(pc) == halt && self.cpu.call_depth <= before {
                 return Some(Some(Stop::Halt));
+            }
+            if was_asleep && self.cpu.asleep() {
+                continue;
             }
             if self.breakpoints.contains(&pc) {
                 return Some(Some(Stop::Breakpoint(pc)));
@@ -272,6 +276,7 @@ impl MachineDs {
 
     fn run_to(&mut self, until: Option<u32>, limit: u64) -> Stop {
         let mut first = true;
+        let mut waiting = false; // halted over the whole last step
         let mut depth = self.cpu.call_depth;
         while self.cpu.cycles < limit {
             let pc = self.cpu.pc;
@@ -281,19 +286,21 @@ impl MachineDs {
             if Some(pc) == until && (!called || self.until_routine) && self.over_sp.is_none_or(|sp| self.cpu.w[15] <= sp) {
                 return Stop::Halt;
             }
-            if !first && self.breakpoints.contains(&pc) {
+            if !first && !waiting && self.breakpoints.contains(&pc) {
                 return Stop::Breakpoint(pc);
             }
-            if !first && let Some((index, value)) = self.debugger.cond_hit_at(pc, |a| self.cpu.peek(a)) {
+            if !first && !waiting && let Some((index, value)) = self.debugger.cond_hit_at(pc, |a| self.cpu.peek(a)) {
                 return Stop::Condition { index, value };
             }
             first = false;
+            let was_asleep = self.cpu.asleep();
             if let Some(stop) = self.step() {
                 return stop;
             }
             if self.strict && !self.cpu.unmodelled.is_empty() {
                 return Stop::Unmodelled;
             }
+            waiting = was_asleep && self.cpu.asleep();
             if self.cpu.sleep_dead() {
                 return Stop::Sleep;
             }

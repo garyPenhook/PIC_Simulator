@@ -133,6 +133,18 @@ XC-DSC programs.
 | W12 | L | T | `pic18.rs` (`sleep_step`) | Not dsPIC: a PIC18 asleep jumps to the watchdog's time-out in one step, past the end of the run, so `basil-sim --max-cycles 1000` can report millions of cycles (seen with a dsPIC hex run on the PIC18F27Q10). The dsPIC bounds the jump by the run (`sleep_horizon`). Open. |
 | W13 | L | R | `dspic_exec.rs` (`PWRSAV`) | The cycle of the `PWRSAV` instruction itself is counted as asleep (the peripherals are brought up to date after it), so Timer1 in Sleep or a UART stopped by it loses one cycle against the part. Open (review nit). |
 
+## Found while using the simulator (2026-12-16)
+
+Seen with PIC18F16Q41 firmware that idles between timer interrupts (`CPUDOZE` `IDLEN` = 1, then `SLEEP`).
+
+| ID | Pri | How | Where | Finding |
+|---|---|---|---|---|
+| U1 | M | T | `mem.rs` (`note_access`), `pic18.rs` (`sleep`) | `CPUDOZE` is reported as an unmodelled SFR ("unmodelled SFRs touched: CPUDOZE"), so it looks as if Idle is not simulated, and `--strict` stops with exit status 3 on any program that selects Idle. Idle itself is modelled: `sleep` reads `IDLEN` (`[A94]`, test `idle_keeps_peripherals_running`). Register `CPUDOZE` as modelled so that selecting Idle gives no note, with a test that runs it under `--strict`. Doze (`DOZEN`, `DOZE`) is not modelled as far as `pic18.rs` shows, so setting those bits should still give a note. **Fixed 2026-12-16:** on PIC18, `CPUDOZE` counts as modelled; writing it with `DOZEN` or `DOE` set gives a note that Doze is not modelled and still lists the register as unmodelled, so `--strict` stops (DS40002214G 17.5.1, DS40002043F 7.6.2). The PIC16 core does the same (see U2). Test `cpudoze_is_reported_only_for_doze`. |
+| U2 | M | R | `pic18.rs` (`sleep`), `pic16.rs` (`SLEEP`) | Idle is taken as full Sleep on the K22 parts, whose `IDLEN` is `OSCCON` bit 7 (DS40001412H Register 2-1, section 3.1.3), with no note; the PIC16 core does not read `CPUDOZE.IDLEN` either, and only lists `CPUDOZE` as unmodelled. Peripherals that should keep running stop. **Fixed 2026-12-16:** the K22 reads `OSCCON.IDLEN`; the PIC16 core has an Idle state (peripherals run, the watchdog wakes). Tests `osccon_idlen_selects_idle`, `idle_keeps_the_peripheral_clocks_running`, `a_watchdog_time_out_wakes_from_idle_and_doze_is_reported`. |
+| U3 | M | T | `pic16.rs`, `pic18.rs` (run loops in `machine*.rs`, `dap.rs`) | A breakpoint on the instruction after `SLEEP` stopped again on every Idle cycle. **Fixed 2026-12-16:** a breakpoint or condition is not looked at again while the CPU is halted over a whole step. Tests `a_breakpoint_after_sleep_does_not_repeat_while_idle`, `a_breakpoint_after_sleep_stops_twice_not_every_idle_cycle`. |
+| U4 | L | R | `pic16.rs`, `pic18.rs` (`sleep_dead`, Idle steps) | In Idle with no interrupt enabled and no watchdog the run ends with `Stop::Sleep` while a transfer may still be going out; Idle is stepped one cycle at a time, so a program that mostly idles simulates slowly. Open. |
+| U5 | L | T | `pic18.rs` (`wake_irq`) | A K22 peripheral interrupt wakes the part only with `PEIE` set; DS40001412H 3.5.1 names only the enable bit. To check against section 9 and silicon. |
+
 ## To check (needs the data sheet / FRM; not stated as errors)
 
 These are places where the code makes a hardware choice that this review could not confirm, because the PDFs are not in

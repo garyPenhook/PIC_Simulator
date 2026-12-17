@@ -207,6 +207,10 @@ pub struct Pic16 {
     ee_base: Option<u32>,
     vector: u32,
     sleeping: bool,
+    /// Asleep in Idle (CPUDOZE.IDLEN = 1): the CPU is halted and the peripheral clocks run (DS40002343F 13.3).
+    idle: bool,
+    /// CPUDOZE, on the parts that have it.
+    a_cpudoze: Option<usize>,
     /// The instruction after SLEEP always runs before an interrupt is taken (12.7 p.113).
     no_irq: bool,
     /// A peripheral set a flag that made a request (PIE & PIR, PEIE for the other groups) pending since the previous
@@ -440,6 +444,8 @@ impl Pic16 {
             ee_base: None,
             vector: dev.vectors.interrupt_high,
             sleeping: false,
+            idle: false,
+            a_cpudoze: dev.find_sfr("CPUDOZE").map(|s| s.addr as usize),
             no_irq: false,
             irq_new: false,
             irq_new_by: Vec::new(),
@@ -925,6 +931,7 @@ impl Pic16 {
             .filter(|&(a, set, clr)| set | clr != 0 && a != 3)
             .collect();
         for a in p.oscillator.addresses() { p.core[a] = true; }
+        if let Some(a) = p.a_cpudoze { p.core[a] = true; } // modelled: IDLEN is read by SLEEP
         p.reset_clock();
         let family = dev.device.name.replacen("PIC16LF", "PIC16F", 1);
         let txcode = if family.starts_with("PIC16F183") { 0x14 }
@@ -981,7 +988,7 @@ impl Pic16 {
 
     /// Advance a pending clock switch; Fosc is stopped in Sleep, so the switch waits (DS40002343F 11.2.5 p.93).
     fn osc_poll(&mut self) {
-        if self.sleeping {
+        if self.fosc_off() {
             return;
         }
         let now = self.cycles;
@@ -1173,6 +1180,11 @@ impl Pic16 {
             }
             Tgt::Mem(a) => {
                 self.note(a);
+                // Doze is not modelled: DOZEN, or DOE, with which RETFIE sets DOZEN (DS40002343F 13.5.1, DS40001839E Register 9-2).
+                if Some(a) == self.a_cpudoze && v & self.implemented[a] & 0x50 != 0 {
+                    self.notes.insert("Doze mode (CPUDOZE DOZEN or DOE) is not modelled: the CPU runs at full speed".into());
+                    self.unmodelled.insert("CPUDOZE".into()); // so that --strict still stops
+                }
                 if self.model_reg(a) {
                     // the models see the old value up to now and the new one from the next sync
                     self.catch_up();
@@ -1770,7 +1782,8 @@ impl Pic16 {
         for i in 0..self.pwmqs.len() {
             let flags = self.pwmqs[i].flags();
             let before = flags.map(|f| self.mem[f.addr] & f.mask != 0);
-            self.pwmqs[i].sync_regs(&mut self.mem, self.cycles, self.sleeping, &mut Vec::new(), &mut self.notes, &mut None);
+            let off = self.fosc_off();
+            self.pwmqs[i].sync_regs(&mut self.mem, self.cycles, off, &mut Vec::new(), &mut self.notes, &mut None);
             self.pwm_flags_after(flags, before);
         }
         for pwm in &mut self.pwms { pwm.update(&mut self.mem); }
@@ -2979,12 +2992,27 @@ impl Pic16 {
         }
     }
 
+    /// The CPU is halted (Sleep or Idle): the PC stays at the next instruction, so a breakpoint there is not reached anew.
+    pub fn asleep(&self) -> bool {
+        self.sleeping
+    }
+
     /// Asleep with nothing that can wake the part (no watchdog or peripheral is modelled yet).
     pub fn sleep_dead(&self) -> bool {
         // a pin the stimulus has yet to change can raise an IOC or INT flag
-        self.sleeping && !self.enabled_flag_any() && self.drive.next_after(self.cycles).is_none()
-            && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
-            && !self.wdt_counts_in_sleep()
+        if !self.sleeping || self.enabled_flag_any() || self.wdt_counts_in_sleep() {
+            return false;
+        }
+        if self.idle {
+            // any peripheral may still raise a flag: dead only with no interrupt enabled
+            return self.irq.iter().all(|&(_, e)| self.mem[e] == 0);
+        }
+        self.drive.next_after(self.cycles).is_none() && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
+    }
+
+    /// Fosc and Fosc/4 are stopped: asleep, and not in Idle.
+    fn fosc_off(&self) -> bool {
+        self.sleeping && !self.idle
     }
 
     /// The watchdog is on in Sleep (WDTE = 3, or 1 with SEN): it will wake the part.
@@ -3193,16 +3221,22 @@ impl Pic16 {
                         self.mem[a] &= !0x10;
                     }
                 }
-                let slept = self.cycles - self.sleep_at;
+                // in Idle no clock stopped, so nothing is owed
+                let slept = if self.idle { 0 } else { self.cycles - self.sleep_at };
                 if let Some(a) = self.adc.as_mut() {
                     a.shift(slept); // only the ADCRC clock runs in Sleep and it is not modelled: the conversion waits
                 }
                 self.mssps.iter_mut().for_each(|q| q.shift(slept)); // the module's clock stopped
-                for u in &mut self.uarts {
+                for u in self.uarts.iter_mut().filter(|_| !self.idle) {
                     u.sleep(false, slept);
                     u.bits(&mut self.mem); // RCIDL, TRMT and the rest are current at once
                 }
                 self.no_irq = true; // the instruction after SLEEP runs first
+            } else if self.idle {
+                // The peripherals run, a cycle at a time. The watchdog is not ticked: a time-out wakes instead of resetting.
+                self.cycles += 1;
+                self.sync_timers();
+                return 1;
             } else {
                 // Jump to the next thing that can wake the part instead of stepping every cycle of a long Sleep: the watchdog
                 // time-out, the next change the stimulus makes (an interrupt-on-change or INT edge, and the only clock of a
@@ -3558,13 +3592,16 @@ impl Pic16 {
                 self.flags(NPD | NTO, NTO);
                 self.sleeping = true;
                 self.sleep_at = self.cycles;
-                self.sync_adc(); // a conversion that ended in this cycle is done, not interrupted
-                if let Some(a) = self.adc.as_mut() {
-                    a.enter_sleep(&mut self.mem, &mut self.notes);
-                }
-                for u in &mut self.uarts {
-                    u.freeze_pins(self.cycles);
-                    u.sleep(true, 0);
+                self.idle = self.a_cpudoze.is_some_and(|a| self.mem[a] & 0x80 != 0);
+                if !self.idle {
+                    self.sync_adc(); // a conversion that ended in this cycle is done, not interrupted
+                    if let Some(a) = self.adc.as_mut() {
+                        a.enter_sleep(&mut self.mem, &mut self.notes);
+                    }
+                    for u in &mut self.uarts {
+                        u.freeze_pins(self.cycles);
+                        u.sleep(true, 0);
+                    }
                 }
                 if let Some(w) = self.wdt.as_mut() {
                     (w.start, w.armed) = (self.cycles, false); // entering Sleep clears the watchdog (14.6)

@@ -253,3 +253,59 @@ fn the_registers_show_the_count() {
         assert_eq!(r(&mut m, "WDTTMR") & 4, 4, "{part}: STATE shows the WWDT armed");
     }
 }
+
+/// Idle (CPUDOZE IDLEN) keeps Timer0 on Fosc/4 running, so its interrupt ends the SLEEP; without IDLEN nothing does.
+#[test]
+fn idle_keeps_the_peripheral_clocks_running() {
+    for (doze, wakes) in [(0x80, true), (0x00, false)] {
+        let mut m = machine("16F17146", &[0x0063, 0x0000, 0x0000, 0x2803], &[("WDTE", 0)]); // SLEEP, NOP, NOP, GOTO 3
+        w(&mut m, "CPUDOZE", doze);
+        w(&mut m, "T0CON1", 0x40); // Fosc/4, 1:1
+        w(&mut m, "TMR0H", 0x20);
+        w(&mut m, "T0CON0", 0x80);
+        w(&mut m, "PIE0", 0x20); // TMR0IE
+        for _ in 0..200 {
+            m.cpu.step();
+        }
+        assert_eq!(r(&mut m, "PIR0") & 0x20 != 0, wakes, "CPUDOZE = {doze:#04X}");
+        assert_eq!(m.cpu.pc > 1, wakes, "CPUDOZE = {doze:#04X}");
+        assert!(m.cpu.unmodelled.is_empty(), "{:?}", m.cpu.unmodelled);
+    }
+}
+
+/// The watchdog ends Idle without a Reset, and Doze is still reported.
+#[test]
+fn a_watchdog_time_out_wakes_from_idle_and_doze_is_reported() {
+    let mut m = machine("16F17146", &[0x0063, 0x0000, 0x2802], &[]);
+    w(&mut m, "CPUDOZE", 0x80);
+    w(&mut m, "WDTCON0", 0x00); // 1 ms
+    m.cpu.step();
+    for _ in 0..100_000 {
+        if m.cpu.pc > 1 {
+            break;
+        }
+        m.cpu.step();
+    }
+    assert_eq!(m.cpu.pc, 2, "woke and went on");
+    assert_eq!(r(&mut m, "CPUDOZE"), 0x80, "no Reset");
+    assert!(m.cpu.unmodelled.is_empty(), "{:?}", m.cpu.unmodelled);
+    w(&mut m, "CPUDOZE", 0x40);
+    assert!(m.cpu.unmodelled.contains("CPUDOZE"));
+}
+
+/// A breakpoint on the instruction after SLEEP stops on arrival, not again on every Idle cycle. The PIC16 wake-up step runs
+/// that instruction, so there is no second stop.
+#[test]
+fn a_breakpoint_after_sleep_does_not_repeat_while_idle() {
+    let mut m = machine("16F17146", &[0x0063, 0x0000, 0x2802], &[("WDTE", 0)]);
+    w(&mut m, "CPUDOZE", 0x80);
+    w(&mut m, "T0CON1", 0x40);
+    w(&mut m, "TMR0H", 0xFF);
+    w(&mut m, "T0CON0", 0x80);
+    w(&mut m, "PIE0", 0x20);
+    m.breakpoints.push(1);
+    assert!(matches!(m.run(None, 10_000), picsim::machine::Stop::Breakpoint(1)));
+    assert!(m.cpu.cycles < 5);
+    assert!(matches!(m.run(None, 10_000), picsim::machine::Stop::Cycles));
+    assert!(m.cpu.pc > 1, "woke and went on");
+}

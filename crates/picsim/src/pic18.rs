@@ -71,6 +71,10 @@ pub struct Pic18 {
     intcon: usize,
     /// RCON when it holds IPEN (bit 7) and INTCON does not (PIC18(L)F2x/4xK22, DS40001412H Register 4-1 p.56).
     rcon_ipen: Option<usize>,
+    /// CPUDOZE, on the parts that have it.
+    cpudoze: Option<usize>,
+    /// The register whose bit 7 is IDLEN: CPUDOZE, or OSCCON on the K22 (DS40001412H Register 2-1).
+    idlen: Option<usize>,
     /// Interrupt sources outside the PIRn/PIEn groups, in INTCON and INTCON3 (K22: TMR0, INT0, RB, INT1, INT2; Fig. 9-1 p.107):
     /// flag (register, mask), enable (register, mask), priority (register, mask), `None` for INT0, always high (9.2 p.106).
     core_irq: Vec<((usize, u8), (usize, u8), Option<(usize, u8)>)>,
@@ -246,6 +250,8 @@ impl Pic18 {
             irq,
             intcon,
             rcon_ipen,
+            cpudoze: dev.find_sfr("CPUDOZE").map(|s| s.addr as usize),
+            idlen: dev.sfr.iter().find(|s| (s.name == "CPUDOZE" || s.name == "OSCCON") && s.fields.iter().any(|f| f.name == "IDLEN")).map(|s| s.addr as usize),
             core_irq,
             osc,
             oscillator: crate::oscillator::Oscillator::new(dev),
@@ -315,6 +321,7 @@ impl Pic18 {
             p.p.route_k22_ccp(p.cfg.get("CCP2MX").is_none_or(|v| v != 0), p.cfg.get("CCP3MX").is_none_or(|v| v != 0));
         }
         for a in p.oscillator.addresses() { p.m.special[a] = Special::Core; }
+        if let Some(a) = p.cpudoze { p.m.special[a] = Special::Core; } // modelled: IDLEN is read by `sleep`
         for (name, v) in crate::config::reset_sfrs(&p.cfg, p.vic) {
             if let Some(&a) = p.cfg_sfrs.get(name) { p.m.mem[a] = v & p.m.implemented[a]; }
         }
@@ -614,6 +621,11 @@ impl Pic18 {
             Special::None | Special::Core => {
                 let keep = if i == self.m.regs.status as usize { self.status_ro } else { 0 };
                 self.m.mem[i] = (v & !keep | self.m.mem[i] & keep) & self.m.implemented[i];
+                // Doze is not modelled: DOZEN, or DOE, with which RETFIE sets DOZEN (DS40002214G 17.5.1, DS40002043F 7.6.2).
+                if Some(i) == self.cpudoze && self.m.mem[i] & 0x50 != 0 {
+                    self.notes.insert("Doze mode (CPUDOZE DOZEN or DOE) is not modelled: the CPU runs at full speed".into());
+                    self.m.unmodelled.insert("CPUDOZE".into()); // so that --strict still stops
+                }
             }
             Special::Sync => {
                 if self.p.watching(&self.m) {
@@ -1181,13 +1193,18 @@ impl Pic18 {
         self.power_flags(false, true);
         self.state = State::Sleeping;
         let now = self.cycles;
-        let idle = self.dev.find_sfr("CPUDOZE").is_some_and(|s| self.m.mem[s.addr as usize] & 0x80 != 0);
+        let idle = self.idlen.is_some_and(|a| self.m.mem[a] & 0x80 != 0);
         self.p.enter_sleep(&mut self.m, now, idle);
     }
 
     fn power_flags(&mut self, pd: bool, to: bool) {
         let (a, p, t) = if let Some(a) = self.rcon_ipen { (a, 4, 8) } else { (self.m.regs.status as usize, 0x20, 0x40) };
         self.m.mem[a] = self.m.mem[a] & !(p | t) | if pd { p } else { 0 } | if to { t } else { 0 };
+    }
+
+    /// The CPU is halted (Sleep or Idle): the PC stays at the next instruction, so a breakpoint there is not reached anew.
+    pub fn asleep(&self) -> bool {
+        self.state == State::Sleeping
     }
 
     /// Nothing can end this Sleep: no interrupt is enabled and the watchdog does not count.

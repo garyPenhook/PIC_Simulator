@@ -99,6 +99,9 @@ impl Target {
     fn step(&mut self) -> Option<Stop> {
         target!(self, m, m.step())
     }
+    fn asleep(&self) -> bool {
+        target!(self, m, m.cpu.asleep())
+    }
     fn sleep_dead(&self) -> bool {
         target!(self, m, m.cpu.sleep_dead())
     }
@@ -669,6 +672,7 @@ impl Adapter {
                 let mut result = None;
                 for _ in 0..256 {
                     let before = t.depth();
+                    let was_asleep = t.asleep();
                     if let Some(s) = t.step() {
                         result = Some(Some(s));
                         break;
@@ -683,7 +687,7 @@ impl Adapter {
                     }
                     if {
                         let pc = t.pc();
-                        t.bps().contains(&pc)
+                        !(was_asleep && t.asleep()) && t.bps().contains(&pc)
                     } {
                         result = Some(Some(Stop::Breakpoint(t.pc())));
                         break;
@@ -710,8 +714,10 @@ impl Adapter {
                         result = Some(Some(Stop::Breakpoint(pc)));
                         break;
                     }
-                    *skip = false;
-                    if let Some(stop) = t.step() {
+                    let was_asleep = t.asleep();
+                    let stopped = t.step();
+                    *skip = was_asleep && t.asleep();
+                    if let Some(stop) = stopped {
                         result = Some(Some(stop));
                         break;
                     }

@@ -834,6 +834,11 @@ impl Dspic {
         wr16m(&mut self.mem, a, v);
     }
 
+    /// The CPU is halted (Sleep or Idle): the PC stays at the next instruction, so a breakpoint there is not reached anew.
+    pub fn asleep(&self) -> bool {
+        self.sleeping.is_some()
+    }
+
     /// Reads a data byte without side effects, for the debugger: CPU registers and computed SFRs (`PORTx`, UART
     /// status) as the CPU would read them (`sfr_view`).
     pub fn peek(&self, ea: u32) -> u8 {
