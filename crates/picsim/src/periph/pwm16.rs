@@ -26,6 +26,8 @@ impl Pwm16 {
             0x2B + n
         } else if name.starts_with("PIC16F152") {
             n
+        } else if name.starts_with("PIC16F153") {
+            8 + n // PWM3OUT 0Bh .. PWM6OUT 0Eh (DS40001897C Table 15-4 p.190)
         } else if name.starts_with("PIC16F180") {
             8 + n
         } else if name.starts_with("PIC16F183") {

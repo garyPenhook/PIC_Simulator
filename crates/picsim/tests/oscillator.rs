@@ -86,6 +86,29 @@ fn pic16_frequency_tables_and_reset_sources() {
     assert_eq!(m.cpu.board.effective_fosc_mhz(), 1.0);
 }
 
+/// PIC16(L)F153xx (DS40001897C ch.9 and Register 5-1 p.109, Registers 9-1 .. 9-6 pp.113-114): RSTOSC 000 is the HFINTOSC at 32 MHz,
+/// 001 the HFINTOSC with OSCFRQ = 16 MHz and the 2x PLL, 110 the 1 MHz clock (OSCFRQ 4 MHz, CDIV 4:1); HFFRQ 000..110 is
+/// 1, 2, 4, 8, 12, 16, 32 MHz.
+#[test]
+fn pic16f153xx_frequency_table_and_reset_sources() {
+    for part in ["16F15313", "16LF15325", "16F15356", "16F15376"] {
+        let mut m = Machine16::new(dev(part)).unwrap();
+        m.cpu.load(&config(&m.dev, &[("RSTOSC", 0), ("CSWEN", 1)]));
+        assert_eq!(m.cpu.board.effective_fosc_mhz(), 32.0, "{part}");
+        for (frq, mhz) in [1., 2., 4., 8., 12., 16., 32.].into_iter().enumerate() {
+            w16(&mut m, "OSCFRQ", frq as u8);
+            assert_eq!(m.cpu.board.effective_fosc_mhz(), mhz, "{part}: {frq}");
+        }
+        m.cpu.load(&config(&m.dev, &[("RSTOSC", 1)]));
+        assert_eq!(m.cpu.board.effective_fosc_mhz(), 32.0, "{part}: HFINTOSC 16 MHz with the 2x PLL");
+        m.cpu.load(&config(&m.dev, &[("RSTOSC", 6)]));
+        assert_eq!(m.cpu.board.effective_fosc_mhz(), 1.0, "{part}");
+        m.cpu.load(&config(&m.dev, &[("RSTOSC", 5)]));
+        assert_eq!(m.cpu.board.effective_fosc_mhz(), 0.031, "{part}");
+        assert!(m.cpu.unmodelled.is_empty());
+    }
+}
+
 #[test]
 fn k22_internal_clock_and_pll() {
     let mut m = Machine::new(dev("18F26K22")).unwrap();

@@ -49,6 +49,8 @@ pub fn code_for(name: &str, n: u8) -> Option<u8> {
         Some(8 + n)
     } else if name.starts_with("PIC16F152") {
         Some(n)
+    } else if name.starts_with("PIC16F153") {
+        Some(8 + n) // CCP1 09h, CCP2 0Ah (DS40001897C Table 15-4 p.190, DS40001866E Table 15-5 p.241)
     } else if name.starts_with("PIC16F183") {
         Some(11 + n)
     } else {

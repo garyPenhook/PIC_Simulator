@@ -1162,3 +1162,15 @@ instruction (three of the word and a zero) at twice the PC value.
 `scripts/dspic_roundtrip.py` (decoder against the XC-DSC assembler on random words, 500,000 clean), `scripts/dspic_diff.py` (random
 instructions run in MDB and picsim from the same random state; registers, accumulators, CORCON, RAM checksums and cycles are compared),
 `scripts/dspic_try.py 'asm; asm'` (one snippet in both) and `scripts/dspic_exec_check.py` (the compiler's `exec_dspic` programs).
+
+## PIC16F153xx (added 2026-12-19)
+
+Device files copied from the compiler repository (PIC16F1xxxx_DFP 1.32.471), data sheets DS40001897C (15313/15323), DS40001889E (15324/15344), DS40001865F (15325/15345), DS40001853E (15354/15355) and DS40001866E (15356/15375/15376/15385/15386). The 6-bit-BSR `Pic16` core, the 152xx-style Timer1/Timer2 (T1CLK, T2HLT/T2CLKCON), the simple ADC and the 171xx-style flash self-write run them unchanged.
+
+* `[A170]` What is specific to the 153xx, all read from the data sheets above:
+  * RxyPPS output codes (DS40001897C Table 15-4 p.190, the same in the other four data sheets): CCP1/2 09h/0Ah, PWM3-6OUT 0Bh-0Eh, TX1/CK1 0Fh, DT1 10h, TX2/CK2 11h, DT2 12h, C1OUT 13h, C2OUT 14h, SCK1/SCL1 15h, SDO1/SDA1 16h, SCK2/SCL2 17h, SDO2/SDA2 18h. The receive pin is `RXxDTPPS`.
+  * Oscillator (Register 5-1 p.109, Registers 9-1 to 9-6, Table 9-1 p.111): RSTOSC 000 starts the HFINTOSC at 32 MHz (OSCFRQ 110), 001 the HFINTOSC at 16 MHz with the 2x PLL (OSCFRQ 101), 110 the 1 MHz clock (OSCFRQ 010, CDIV 4:1), 101 the LFINTOSC, 010 EXTOSC with the 4x PLL, 111 EXTOSC. OSCFRQ 000..110 is 1, 2, 4, 8, 12, 16, 32 MHz. NOSC 000, 011 and 100 are reserved and a write of one is ignored. OSCSTAT is EXTOR, HFOR, MFOR, LFOR, ADOR and PLLR. The 2x PLL is modelled only on a 16 MHz HFINTOSC (other frequencies give no derivable Fosc and a note). The start-up time of a switch is the one the other parts use (1024 Tosc for a crystal, 200 us for a PLL).
+  * The simple ADC (ADCON0 CHS<5:0>/GO/ADON, ADCON1 ADFM/ADCS/ADPREF, 11.5 TAD, DS40001897C 20.1.4 p.216) is the 152xx/183xx model; FVRRDY always reads 1 (Register 18-1 note 1 p.209).
+  * Device-file masks corrected against the data sheet (the pack drops bits, as for R2 and R27 in `REVIEW-FINDINGS.md`): `T2CON` 127 -> 255 (ON, bit 7; with the old mask Timer2, and so PWM, never ran) and `DAC1CON0` 28 -> 189 (EN, OE1, NSS) on all 26 parts.
+  * Not modelled, as on the PIC16F183xx: the comparators (CMxCON0/1, CMxNSEL/PSEL), CLC, NCO, CWG, DAC, ZCD, SMT, CRC and scanner, and the MSSP waveforms on the pins (byte level only).
+

@@ -131,6 +131,8 @@ fn ten_bit_pwm_period_duty_and_pps_on_all_basic_families() {
     for (part, n, code) in [
         ("16F13145", 1, 0x2C),
         ("16F15244", 3, 3),
+        ("16F15313", 3, 0x0B), // PWM3OUT 0Bh .. PWM6OUT 0Eh, DS40001897C Table 15-4 p.190
+        ("16F15376", 6, 0x0E),
         ("16F18056", 3, 11),
         ("16F18076", 3, 11),
         ("16F18346", 5, 2),
@@ -478,6 +480,8 @@ fn every_pic16_device_description_runs_each_standalone_pwm_instance() {
                 0x2B + n
             } else if name.starts_with("16F152") {
                 n
+            } else if name.starts_with("16F153") {
+                8 + n
             } else if name.starts_with("16F180") {
                 8 + n
             } else {

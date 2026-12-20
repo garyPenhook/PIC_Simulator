@@ -379,7 +379,7 @@ fn simple_run(s: &Simple, con1: u16) -> (Machine16, u64) {
 #[test]
 fn simple_adc_conversion_time_result_and_flag() {
     // 11.5 TAD `[A113]`, MDB: tests/probe/adc_simple_n.S
-    for part in ["16F15244", "16F18346", "16F15213", "16F18313"] {
+    for part in ["16F15244", "16F18346", "16F15213", "16F18313", "16F15313", "16LF15376"] { // 153xx: 11.5 TAD, DS40001897C 20.1.4 p.216
         let s = simple(part);
         // ADCS = 100: FOSC/4 = one TAD per instruction cycle; FM = 1 right justified; the 12-bit code is limited to 10 bits
         let (m, n) = simple_run(&s, 0x80 | 0x40);
@@ -428,6 +428,21 @@ fn simple_adc_sleep_aborts_the_conversion() {
     assert_eq!((m.cpu.mem[s.rh], m.cpu.mem[s.rl]), (0, 0), "ADRES not loaded");
 }
 
+
+#[test]
+fn fvr_ready_is_always_set_on_the_pic16f153xx() {
+    // DS40001897C Register 18-1 note 1 p.209: "FVRRDY is always '1'"
+    for part in ["16F15313", "16LF15356"] {
+        let s = simple(part);
+        let dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../devices/{part}.toml"))).unwrap();
+        let fvr = dev.find_sfr("FVRCON").unwrap().addr as usize;
+        let mut p = set(&[(fvr, 0x00)]);
+        p.extend([NOP; 4]);
+        let mut m = machine_of(s.part, &p, &[], "");
+        run(&mut m, 4);
+        assert_eq!(m.cpu.mem[fvr] & 0x40, 0x40, "{part}");
+    }
+}
 
 #[test]
 fn fvr_ready_is_always_set_on_the_pic16f152xx() {

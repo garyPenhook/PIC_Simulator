@@ -4,7 +4,7 @@ use devdesc::Device;
 use picsim::machine16::Machine16;
 use std::path::Path;
 
-const PARTS: [&str; 6] = ["16F17146", "16F18346", "16F13145", "16F13245", "16F15244", "16F18056"];
+const PARTS: [&str; 8] = ["16F17146", "16F18346", "16F13145", "16F13245", "16F15244", "16F18056", "16F15313", "16LF15376"];
 const NOP: u16 = 0;
 const BRA_SELF: u16 = 0x33FF;
 
@@ -95,13 +95,15 @@ fn open_drain_releases_high_and_sinks_low_with_gpio_and_peripheral_sources() {
 }
 
 fn tx_code(part: &str, n: u8) -> u8 {
+    // PIC16F153xx: TX1/CK1 0Fh, DT1 10h, TX2/CK2 11h (DS40001866E Table 15-5 p.241)
+    if part.contains("F153") { return 0x0F + 2 * (n - 1); }
     (match part { "16F18346" => 0x14, "16F15244" => 5, "16F18056" => 0x0E, _ => 0x13 }) + 3 * (n - 1)
 }
 
 fn serial(m: &mut Machine16, part: &str, n: u8) {
     w(m, "ANSELA", 0);
     w(m, "RA0PPS", tx_code(part, n));
-    let rx = if part == "16F18346" { "RXPPS".to_string() } else { format!("RX{n}PPS") };
+    let rx = if part == "16F18346" { "RXPPS".to_string() } else if part.contains("F153") { format!("RX{n}DTPPS") } else { format!("RX{n}PPS") };
     w(m, &rx, 0); // receiver observes the very pin carrying TX
     w(m, &format!("RC{n}STA"), 0x90);
     w(m, &format!("TX{n}STA"), 0x24); // four cycles per bit, TRIS deliberately left as input
@@ -163,10 +165,10 @@ fn gpio_edges_reach_timer_clock_and_ioc_without_stimulus() {
 
 #[test]
 fn pwm_edges_loop_back_to_timer0_and_ccp2_capture() {
-    for part in ["16F17146", "16F18346", "16F13145", "16F13245", "16F15244"] {
+    for part in ["16F17146", "16F18346", "16F13145", "16F13245", "16F15244", "16F15313", "16LF15376"] {
         let mut m = machine(part, &[NOP; 400], "");
         w(&mut m, "TRISA", 0xFE);
-        let code = match part { "16F18346" => 12, "16F15244" => 1, _ => 9 };
+        let code = match part { "16F18346" => 12, "16F15244" => 1, _ => 9 }; // 153xx: CCP1 09h (DS40001897C Table 15-4)
         w(&mut m, "RA0PPS", code);
         w(&mut m, "T0CKIPPS", 0);
         w(&mut m, "T0CON1", 0);

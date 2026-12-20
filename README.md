@@ -40,6 +40,7 @@ The same program in the disassembly view, with the special function register lis
 | PIC18-K22 | 18F23K22 … 18F46K22 and the LF variants |
 | PIC16F131xx / F132xx | 16F13113 … 16F13145, 16F13214 … 16F13245 |
 | PIC16F152xx | 16F15213 … 16F15244 |
+| PIC16F153xx | 16F15313 … 16F15386 and the LF variants |
 | PIC16F171xx | 16F17126, 16F17146 |
 | PIC16F180x6 | 16F18056, 16F18076 |
 | PIC16F183xx | 16F18313 … 16F18346 and the LF variants |

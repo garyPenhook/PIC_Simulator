@@ -122,7 +122,7 @@ impl Adc {
             let flag = Flag::find(dev, "ADIF")?;
             return Some(Adc { con, clk: 0, pre: 0, acq: 0, wide: None, go_needs_on: true, simple: Some(con2), pch: 0, nch: None, k22: true, resl, resh, flag, bits: 10, conv_tad: 0, end: None, feed: Vec::new() });
         }
-        if !(name.starts_with("PIC16F152") || name.starts_with("PIC16F183") || name.starts_with("PIC16LF183")) {
+        if !(name.starts_with("PIC16F152") || name.starts_with("PIC16F153") || name.starts_with("PIC16LF153") || name.starts_with("PIC16F183") || name.starts_with("PIC16LF183")) {
             return None;
         }
         let (con, con1, resl, resh) = (addr(dev, "ADCON0")?, addr(dev, "ADCON1")?, addr(dev, "ADRESL")?, addr(dev, "ADRESH")?);

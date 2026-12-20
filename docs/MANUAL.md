@@ -1,6 +1,6 @@
 # pic-sim Manual
 
-Revision for **pic-sim 0.2.21** and **basil-sim 0.2.21** (one workspace version). Simulated families: **PIC18** (PIC18F27Q10, the PIC18F04/05/06/14/15/16Q41 and the PIC18(L)F23/24/25/26/43/44/45/46K22), **PIC16 enhanced mid-range** (PIC16F131xx, 132xx, 152xx, 171xx, 180x6 and 183xx) and **dsPIC33** (dsPIC33CK64MC105).
+Revision for **pic-sim 0.2.21** and **basil-sim 0.2.21** (one workspace version). Simulated families: **PIC18** (PIC18F27Q10, the PIC18F04/05/06/14/15/16Q41 and the PIC18(L)F23/24/25/26/43/44/45/46K22), **PIC16 enhanced mid-range** (PIC16F131xx, 132xx, 152xx, 153xx, 171xx, 180x6 and 183xx) and **dsPIC33** (dsPIC33CK64MC105).
 
 This manual describes what the simulator does today. It is organised in the order you meet the tools: what the simulator is, how to build and start it, how to prepare a program for it, the graphical front end `pic-sim`, the command-line front end `basil-sim`, the stimulus file that describes the outside world, the simulated board (LEDs and OLED), and finally what is and is not modelled. Anything not listed here is not supported.
 
@@ -180,6 +180,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F131xx | 16F13113, 13114, 13115, 13123, 13124, 13125, 13143, 13144, 13145 | PIC16 enhanced | |
 | PIC16F132xx | 16F13214, 13215, 13224, 13225, 13244, 13245 | PIC16 enhanced | 8-, 14- and 20-pin parts (DS40002686B); 256 bytes of data EEPROM; the 10-bit ADC converts in 12 TAD + 2 TCY (the PIC16F131xx takes 14 TAD) |
 | PIC16F152xx | 16F15213, 15214, 15223, 15224, 15243, 15244 | PIC16 enhanced | |
+| PIC16F153xx | 16F15313, 15323, 15324, 15325, 15344, 15345, 15354, 15355, 15356, 15375, 15376, 15385, 15386 and the **LF** variants 16LF15313 … 16LF15386 | PIC16 enhanced | Timers 0/1/2, CCP1/2, PWM3-6, EUSART (one on the 15313 and 15323, two on the others), MSSP (one up to the 15345, two on the 15354 and larger), the simple 10-bit ADC, the watchdog, program flash self-write; no data EEPROM. The comparators, CLC, NCO, CWG, DAC and ZCD are plain storage, as on the PIC16F183xx. `docs/FACTS-SIM.md` `[A170]` |
 | PIC16F171xx | 16F17126, 16F17146 | PIC16 enhanced | |
 | PIC16F180x6 | 16F18056, 16F18076 | PIC16 enhanced | |
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |

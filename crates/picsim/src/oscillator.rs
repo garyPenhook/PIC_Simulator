@@ -7,6 +7,9 @@ pub(crate) struct Oscillator {
     regs: Vec<(String, usize, u8)>,
     pic16: bool,
     legacy: bool,
+    /// PIC16(L)F153xx (DS40001897C ch.9): NOSC 110 HFINTOSC, 101 LFINTOSC, 111 EXTOSC, 010 EXTOSC with 4x PLL, 001 HFINTOSC
+    /// with 2x PLL; HFFRQ 000..110 = 1, 2, 4, 8, 12, 16, 32 MHz; OSCSTAT = EXTOR HFOR MFOR LFOR - ADOR - PLLR.
+    f153: bool,
     k22: bool,
     q41: bool,
     sosc: bool,
@@ -62,13 +65,15 @@ pub struct Timing {
 impl Oscillator {
     pub fn new(d: &Device) -> Self {
         let k22 = d.find_sfr("OSCCON").is_some_and(|s| s.fields.iter().any(|f| f.name == "IRCF"));
+        let f153 = d.device.family == "pic16e" && d.device.name.starts_with("PIC16") && d.device.name.contains("F153");
         Self {
             regs: ["OSCCON", "OSCCON1", "OSCCON2", "OSCCON3", "OSCFRQ", "OSCEN", "OSCSTAT", "OSCSTAT1", "OSCTUNE"]
                 .into_iter()
                 .filter_map(|n| d.find_sfr(n).map(|s| (n.into(), s.addr as usize, s.implemented.unwrap_or(255) as u8)))
                 .collect(),
             pic16: d.device.family == "pic16e",
-            legacy: d.find_sfr("OSCFRQ").is_some_and(|s| s.fields.iter().any(|f| f.name == "HFFRQ")) && d.device.family == "pic16e",
+            legacy: d.find_sfr("OSCFRQ").is_some_and(|s| s.fields.iter().any(|f| f.name == "HFFRQ")) && d.device.family == "pic16e" && !f153,
+            f153,
             k22,
             q41: d.find_sfr("SHADCON").is_some(),
             sosc: d.find_sfr("OSCEN").is_some_and(|s| s.fields.iter().any(|f| f.name == "SOSCEN")),
@@ -103,7 +108,15 @@ impl Oscillator {
 
     pub fn reset(&self, m: &mut [u8], cfg: &Config) {
         let Some(r) = cfg.get("RSTOSC") else { return };
-        let (src, div, frq) = if self.legacy {
+        let (src, div, frq) = if self.f153 {
+            // RSTOSC 000 starts the HFINTOSC at 32 MHz (COSC 110), 001 the 2x PLL with OSCFRQ = 16 MHz, 110 the 1 MHz clock
+            // (HFFRQ 010 with CDIV 4:1); DS40001897C Register 5-1 p.109, Register 9-1 note 4 p.113, Register 9-6 note 1 p.114.
+            (
+                if r == 0 { 6 } else { r as u8 },
+                if r == 6 { 2 } else { 0 },
+                match r { 0 => 6, 1 => 5, 6 => 2, _ => 5 },
+            )
+        } else if self.legacy {
             (if r == 6 { 6 } else { r as u8 }, if r == 6 { 2 } else { 0 }, if r == 6 { 3 } else { 6 })
         } else if self.pic16 {
             if self.addr("OSCCON").is_some() {
@@ -148,7 +161,15 @@ impl Oscillator {
             self.get(m, "OSCCON")
         };
         let src = c >> 4 & 7;
-        let active = if self.legacy {
+        let active = if self.f153 {
+            match src {
+                6 => 0x40,
+                1 => 0x41,
+                5 => 0x10,
+                2 => 0x81,
+                _ => 0x80,
+            }
+        } else if self.legacy {
             match src {
                 0 => 0x41,
                 6 => 0x40,
@@ -194,10 +215,12 @@ impl Oscillator {
                 return ev;
             }
             let src = v >> 4 & 7;
-            if src == (if self.legacy { 3 } else { 4 }) && !self.sosc {
+            if src == (if self.legacy { 3 } else { 4 }) && !self.sosc && !self.f153 {
                 return ev;
             }
-            if !(if self.legacy {
+            if !(if self.f153 {
+                matches!(src, 1 | 2 | 5 | 6 | 7)
+            } else if self.legacy {
                 matches!(src, 0 | 1 | 3 | 4 | 6 | 7)
             } else {
                 matches!(src, 2 | 4 | 5 | 6 | 7)
@@ -258,7 +281,7 @@ impl Oscillator {
     /// 010 (001 on the PIC16F183xx) and EXTOSC is 111; the PIC16F183xx also has HFINTOSC with the 2x PLL (000).
     fn startup_us(&self, src: u8, cfg: &Config, ext_mhz: f64) -> f64 {
         let crystal = cfg.get("FEXTOSC").is_some_and(|f| f <= 2);
-        let (ext, pll) = if self.legacy { (matches!(src, 1 | 7), matches!(src, 0 | 1)) } else { (matches!(src, 2 | 7), src == 2) };
+        let (ext, pll) = if self.f153 { (matches!(src, 2 | 7), matches!(src, 1 | 2)) } else if self.legacy { (matches!(src, 1 | 7), matches!(src, 0 | 1)) } else { (matches!(src, 2 | 7), src == 2) };
         (if ext && crystal { 1024.0 / ext_mhz } else { 0.0 }) + if pll { 200.0 } else { 0.0 }
     }
 
@@ -364,7 +387,9 @@ impl Oscillator {
         };
         let src = c >> 4 & 7;
         let frq = self.get(m, "OSCFRQ") as usize;
-        let hf = if self.legacy {
+        let hf = if self.f153 {
+            [1.0, 2.0, 4.0, 8.0, 12.0, 16.0, 32.0].get(frq).copied()
+        } else if self.legacy {
             [Some(1.0), Some(2.0), None, Some(4.0), Some(8.0), Some(12.0), Some(16.0), Some(32.0)]
                 .get(frq.min(7))
                 .copied()
@@ -374,7 +399,14 @@ impl Oscillator {
         } else {
             [1.0, 2.0, 4.0, 8.0, 12.0, 16.0, 32.0, 48.0, 64.0].get(frq).copied()
         };
-        let f = if self.legacy {
+        let f = if self.f153 {
+            match src {
+                6 => hf,
+                1 => hf.filter(|&f| f == 16.0).map(|f| f * 2.0),
+                5 => Some(0.031),
+                _ => None,
+            }
+        } else if self.legacy {
             match src {
                 0 => hf.filter(|f| [8.0, 12.0, 16.0].contains(f)).map(|f| f * 2.0),
                 6 => hf,

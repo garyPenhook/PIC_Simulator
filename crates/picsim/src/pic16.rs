@@ -716,6 +716,10 @@ impl Pic16 {
             Some((0x15, 0x16))
         } else if name.starts_with("PIC16F183") {
             Some((0x18, 0x19))
+        } else if name.starts_with("PIC16F153") {
+            // SCK1/SCL1 15h, SDO1/SDA1 16h; SCK2/SCL2 17h, SDO2/SDA2 18h (DS40001897C Table 15-4 p.190, DS40001889E, DS40001865F,
+            // DS40001853E, DS40001866E Table 15-5 p.241): chosen per module below
+            Some((0x15, 0x16))
         } else {
             None
         };
@@ -730,6 +734,7 @@ impl Pic16 {
                     p.mssp_reg[a] = Some((i, sub as u8));
                 }
                 if let (Some(c), Some(d)) = (addr(&format!("SSP{n}CLKPPS")), addr(&format!("SSP{n}DATPPS"))) {
+                    let codes = if name.starts_with("PIC16F153") { codes.map(|(s, d)| (s + 2 * (n - 1), d + 2 * (n - 1))) } else { codes };
                     p.i2c_pps.push((n, c, d, codes));
                 }
                 p.mssps.push(q);
@@ -757,8 +762,9 @@ impl Pic16 {
         if let Some(a) = dev.find_sfr("FVRCON").map(|s| s.addr as usize).filter(|&a| a < MEM) {
             p.core[a] = true;
             p.a_fvr = Some(a);
-            let n = dev.device.name.as_str();
-            p.fvr_always = n.starts_with("PIC16F152");
+            let n = dev.device.name.replacen("PIC16LF", "PIC16F", 1);
+            // FVRRDY is always 1: DS40002195E (152xx), DS40001897C Register 18-1 note 1 p.209 (153xx)
+            p.fvr_always = n.starts_with("PIC16F152") || n.starts_with("PIC16F153");
             if p.fvr_always {
                 p.mem[a] |= 0x40;
             }
@@ -962,12 +968,14 @@ impl Pic16 {
         let family = dev.device.name.replacen("PIC16LF", "PIC16F", 1);
         let txcode = if family.starts_with("PIC16F183") { 0x14 }
             else if family.starts_with("PIC16F152") { 0x05 }
+            else if family.starts_with("PIC16F153") { 0x0F } // TX1/CK1 0Fh, DT1 10h, TX2/CK2 11h, DT2 12h (DS40001866E Table 15-5 p.241)
             else if family.starts_with("PIC16F180") { 0x0E }
             else if family.starts_with("PIC16F171") || family.starts_with("PIC16F131") || family.starts_with("PIC16F132") { 0x13 }
             else { 0 };
         for u in &p.uarts {
-            let rx = addr(&format!("RX{}PPS", u.num)).or_else(|| (u.num == 1).then(|| addr("RXPPS")).flatten());
-            p.uart_pins.push((rx, if txcode == 0 { 0 } else { txcode + 3 * (u.num - 1) }));
+            // RXxPPS, RXPPS on the PIC16F183xx, RXxDTPPS on the PIC16F153xx (DS40001897C Table 15-2)
+            let rx = addr(&format!("RX{}PPS", u.num)).or_else(|| addr(&format!("RX{}DTPPS", u.num))).or_else(|| (u.num == 1).then(|| addr("RXPPS")).flatten());
+            p.uart_pins.push((rx, if txcode == 0 { 0 } else { txcode + if family.starts_with("PIC16F153") { 2 } else { 3 } * (u.num - 1) }));
         }
         p.pin_history = (0..p.ports.len()).map(|i| VecDeque::from([(0, p.pin_state(i, 0))])).collect();
         Ok(p)
