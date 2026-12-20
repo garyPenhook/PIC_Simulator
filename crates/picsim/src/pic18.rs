@@ -621,11 +621,6 @@ impl Pic18 {
             Special::None | Special::Core => {
                 let keep = if i == self.m.regs.status as usize { self.status_ro } else { 0 };
                 self.m.mem[i] = (v & !keep | self.m.mem[i] & keep) & self.m.implemented[i];
-                // Doze is not modelled: DOZEN, or DOE, with which RETFIE sets DOZEN (DS40002214G 17.5.1, DS40002043F 7.6.2).
-                if Some(i) == self.cpudoze && self.m.mem[i] & 0x50 != 0 {
-                    self.notes.insert("Doze mode (CPUDOZE DOZEN or DOE) is not modelled: the CPU runs at full speed".into());
-                    self.m.unmodelled.insert("CPUDOZE".into()); // so that --strict still stops
-                }
             }
             Special::Sync => {
                 if self.p.watching(&self.m) {
@@ -889,6 +884,7 @@ impl Pic18 {
         if self.irq_defer.is_none() {
             self.p.clear_event();
         }
+        let doze = self.doze_ratio();
         let w = self.fetch(self.pc);
         let at = self.pc;
         self.pc = (self.pc + 2) & self.pc_mask;
@@ -1104,6 +1100,11 @@ impl Pic18 {
             0xE => self.groupe(w),
             _ => {} // 0xFxxx executed alone is a NOP
         }
+        // Doze: the CPU runs one instruction cycle in N while the peripherals keep the system clock (DS40002214G 17.1 p.288,
+        // DS40001897C 11.1), so an instruction of c cycles takes c * N `[A171]`.
+        if doze > 1 {
+            self.cycles += (self.cycles - start) * (doze - 1);
+        }
         self.dma_bubbles(w, self.cycles - start, was_isr);
         let now = self.cycles;
         if self.lazy {
@@ -1253,6 +1254,9 @@ impl Pic18 {
         self.p.sync(&mut self.m, next);
         let by_wdt = self.p.wdt_woke();
         if by_wdt || self.wake_irq() {
+            if !by_wdt && self.idlen.is_some_and(|a| self.m.mem[a] & 0x80 != 0) {
+                self.doze_roi(); // the interrupt that ends Idle restores full speed (DS40002214G 17.3.1)
+            }
             self.power_flags(false, !by_wdt);
             self.state = State::Running;
             self.p.exit_sleep(next);
@@ -1365,9 +1369,11 @@ impl Pic18 {
         if allow_defer && deferred.is_none() && !gie_cleared && !mvec && self.p.peek_event().is_some() {
             // `[A108]` the instruction already fetched runs first; the vector is 3 cycles after it started.
             self.irq_defer = self.p.peek_event().map(|e| (e, self.cycles));
+            self.doze_roi(); // the instruction already fetched runs at full speed
             return;
         }
         let ret = self.pc;
+        self.doze_roi();
         self.push(ret);
         let level = self.stack_level() as usize;
         self.entry_irq[level] = true;
@@ -1441,7 +1447,25 @@ impl Pic18 {
         self.m.mem[self.intcon1] = self.m.mem[self.intcon1] & 0x3F | stat;
     }
 
+    /// N of the 1:N ratio the CPU runs at: 1 unless CPUDOZE.DOZEN is set, else 2 << DOZE<2:0>.
+    fn doze_ratio(&self) -> u64 {
+        match self.cpudoze {
+            Some(a) if self.m.mem[a] & 0x40 != 0 => 2 << (self.m.mem[a] & 7),
+            _ => 1,
+        }
+    }
+
+    /// Entering an interrupt service routine, or waking from Idle by an interrupt, with ROI set clears DOZEN.
+    fn doze_roi(&mut self) {
+        if let Some(a) = self.cpudoze && self.m.mem[a] & 0x20 != 0 {
+            self.m.mem[a] &= !0x40;
+        }
+    }
+
     fn retfie(&mut self, s: bool) {
+        if let Some(a) = self.cpudoze && self.m.mem[a] & 0x10 != 0 {
+            self.m.mem[a] |= 0x40; // DOE: exiting the ISR returns the CPU to the reduced rate
+        }
         self.cycles += 1;
         self.pc = self.pop();
         let level = self.in_service.pop();

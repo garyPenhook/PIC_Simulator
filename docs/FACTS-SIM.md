@@ -651,7 +651,7 @@ The shared register model runs on Q10 and all six Q41 parts. `tests/wdt.rs` cove
   They stop where they are and go on from there at the wake-up: every cycle they have in hand moves later by the length of the Sleep (`Periph::thaw`). Pins keep their levels (22.4.7 p.354).
   Still running: the watchdog (`[A93]`), the comparators, the CLCs, the CWG dead band (`[A73]`: counted in Fosc, which a CS = 0 CWG does not have in Sleep, 25.4 p.389; the model does not stop it) and the data EEPROM
   write (its clock is not stated; it is not stopped). Idle (CPUDOZE IDLEN = 1, 7.3 p.71) keeps every peripheral clock running; the rest of Idle (PD/TO, WWDT wake) is as for Sleep.
-  Doze is not modelled: a write to CPUDOZE with DOZEN or DOE set gives a note and lists the register as unmodelled (DS40002214G 17.5.1, DS40002043F 7.6.2, DS40002343F 13.5.1).
+  Doze is modelled since 0.2.22, see `[A171]`.
   The K22 selects Idle with OSCCON.IDLEN (DS40001412H Register 2-1, 3.1.3) and the PIC16 parts with CPUDOZE.IDLEN (DS40002343F 13.3,
   DS40001839E 9.1.3): peripheral clocks run, and a watchdog time-out wakes the part instead of resetting it. On the PIC16 core the
   watchdog runs in Idle in the modes it runs in Sleep (assumption, as on the PIC18; not measured).
@@ -1173,4 +1173,6 @@ Device files copied from the compiler repository (PIC16F1xxxx_DFP 1.32.471), dat
   * The simple ADC (ADCON0 CHS<5:0>/GO/ADON, ADCON1 ADFM/ADCS/ADPREF, 11.5 TAD, DS40001897C 20.1.4 p.216) is the 152xx/183xx model; FVRRDY always reads 1 (Register 18-1 note 1 p.209).
   * Device-file masks corrected against the data sheet (the pack drops bits, as for R2 and R27 in `REVIEW-FINDINGS.md`): `T2CON` 127 -> 255 (ON, bit 7; with the old mask Timer2, and so PWM, never ran) and `DAC1CON0` 28 -> 189 (EN, OE1, NSS) on all 26 parts.
   * Not modelled, as on the PIC16F183xx: the comparators (CMxCON0/1, CMxNSEL/PSEL), CLC, NCO, CWG, DAC, ZCD, SMT, CRC and scanner, and the MSSP waveforms on the pins (byte level only).
+
+* `[A171]` Doze (CPUDOZE.DOZEN; PIC16 and PIC18 parts that have CPUDOZE; DS40001897C 11.1 p.139-140 and Register 11-2 p.144, DS40002214G 17.1-17.3 p.288-289): the CPU executes one instruction cycle out of N, N = 2 << DOZE<2:0> (1:2 ... 1:256), and the peripherals keep the system clock, so an instruction of c cycles takes c x N peripheral cycles (a multi-cycle instruction is executed to completion, Fig. 11-1 note 1). The ratio is the one in force when the instruction starts, so the instruction that sets DOZEN runs at full speed and the one that clears it at the reduced rate. ROI = 1 clears DOZEN when an interrupt is recognised (the prefetched instruction then already runs at full speed), and when an interrupt ends Idle; DOE = 1 sets DOZEN when RETFIE executes. Interrupt latency grows with the ratio because the interrupt is looked for only at the end of an instruction. Not modelled: the ICD override of DOZEN (note 2 of Register 11-2). **MDB does not model Doze** (`tests/probe/doze.S`: the same cycle count with every ratio), so this follows the data sheets alone; `tests/pic16_doze.rs`.
 

@@ -273,9 +273,9 @@ fn idle_keeps_the_peripheral_clocks_running() {
     }
 }
 
-/// The watchdog ends Idle without a Reset, and Doze is still reported.
+/// The watchdog ends Idle without a Reset.
 #[test]
-fn a_watchdog_time_out_wakes_from_idle_and_doze_is_reported() {
+fn a_watchdog_time_out_wakes_from_idle() {
     let mut m = machine("16F17146", &[0x0063, 0x0000, 0x2802], &[]);
     w(&mut m, "CPUDOZE", 0x80);
     w(&mut m, "WDTCON0", 0x00); // 1 ms
@@ -289,8 +289,6 @@ fn a_watchdog_time_out_wakes_from_idle_and_doze_is_reported() {
     assert_eq!(m.cpu.pc, 2, "woke and went on");
     assert_eq!(r(&mut m, "CPUDOZE"), 0x80, "no Reset");
     assert!(m.cpu.unmodelled.is_empty(), "{:?}", m.cpu.unmodelled);
-    w(&mut m, "CPUDOZE", 0x40);
-    assert!(m.cpu.unmodelled.contains("CPUDOZE"));
 }
 
 /// A breakpoint on the instruction after SLEEP stops on arrival, not again on every Idle cycle. The PIC16 wake-up step runs

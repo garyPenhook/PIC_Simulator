@@ -1214,11 +1214,6 @@ impl Pic16 {
             }
             Tgt::Mem(a) => {
                 self.note(a);
-                // Doze is not modelled: DOZEN, or DOE, with which RETFIE sets DOZEN (DS40002343F 13.5.1, DS40001839E Register 9-2).
-                if Some(a) == self.a_cpudoze && v & self.implemented[a] & 0x50 != 0 {
-                    self.notes.insert("Doze mode (CPUDOZE DOZEN or DOE) is not modelled: the CPU runs at full speed".into());
-                    self.unmodelled.insert("CPUDOZE".into()); // so that --strict still stops
-                }
                 if self.model_reg(a) {
                     // the models see the old value up to now and the new one from the next sync
                     self.catch_up();
@@ -3115,6 +3110,7 @@ impl Pic16 {
             return false;
         }
         self.mem[self.a_intcon] &= !0x80;
+        self.doze_roi();
         let before = self.mem[self.a_stkptr];
         self.push(self.pc);
         if self.mem[self.a_stkptr] != before {
@@ -3379,6 +3375,9 @@ impl Pic16 {
                         self.mem[a] &= !0x10;
                     }
                 }
+                if self.idle && self.enabled_flag_any() {
+                    self.doze_roi(); // the interrupt that ends Idle restores full speed
+                }
                 // in Idle no clock stopped, so nothing is owed
                 let slept = if self.idle { 0 } else { self.cycles - self.sleep_at };
                 if let Some(a) = self.adc.as_mut() {
@@ -3435,6 +3434,7 @@ impl Pic16 {
         let fresh = std::mem::take(&mut self.irq_new) && self.enabled_flag();
         self.irq_new_by.clear();
         if fresh && self.mem[self.a_intcon] & 0x80 != 0 && !self.no_irq {
+            self.doze_roi(); // the prefetched instruction already runs at full speed (11.1.2 p.140)
             self.run_one();
             self.catch_up();
             self.sync_timers();
@@ -3458,6 +3458,8 @@ impl Pic16 {
     /// Fetch and execute one instruction.
     fn run_one(&mut self) {
         self.no_irq = false;
+        let doze = self.doze_ratio();
+        let c0 = self.cycles;
         let w = self.fetch(self.pc);
         let at = self.pc;
         self.pc = self.inc_pc(self.pc);
@@ -3470,6 +3472,26 @@ impl Pic16 {
         self.flash_cycle = false;
         self.exec(w);
         self.cycles += self.extra + u64::from(self.flash_cycle);
+        // Doze: the CPU runs one instruction cycle in N and the peripherals go on at the system clock (DS40001897C 11.1 p.139),
+        // so an instruction of c cycles takes c * N peripheral cycles `[A171]`.
+        if doze > 1 {
+            self.cycles += (self.cycles - c0) * (doze - 1);
+        }
+    }
+
+    /// N of the 1:N ratio the CPU runs at: 1 unless CPUDOZE.DOZEN is set, else 2 << DOZE<2:0> (1:2 ... 1:256).
+    fn doze_ratio(&self) -> u64 {
+        match self.a_cpudoze {
+            Some(a) if self.mem[a] & 0x40 != 0 => 2 << (self.mem[a] & 7),
+            _ => 1,
+        }
+    }
+
+    /// Entering the interrupt service routine with ROI set clears DOZEN: the CPU is at full speed again.
+    fn doze_roi(&mut self) {
+        if let Some(a) = self.a_cpudoze && self.mem[a] & 0x20 != 0 {
+            self.mem[a] &= !0x40;
+        }
     }
 
     /// The PC ran off the last word of program memory and wrapped to 0 (C3): usually a program that does not end in a loop.
@@ -3709,6 +3731,9 @@ impl Pic16 {
                 if w == 0x0009 {
                     self.mem[self.a_intcon] |= 0x80;
                     self.restore_context();
+                    if let Some(a) = self.a_cpudoze && self.mem[a] & 0x10 != 0 {
+                        self.mem[a] |= 0x40; // DOE: the CPU goes back to the reduced rate
+                    }
                 }
                 self.jump(to);
             }
