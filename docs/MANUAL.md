@@ -180,7 +180,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F131xx | 16F13113, 13114, 13115, 13123, 13124, 13125, 13143, 13144, 13145 | PIC16 enhanced | |
 | PIC16F132xx | 16F13214, 13215, 13224, 13225, 13244, 13245 | PIC16 enhanced | 8-, 14- and 20-pin parts (DS40002686B); 256 bytes of data EEPROM; the 10-bit ADC converts in 12 TAD + 2 TCY (the PIC16F131xx takes 14 TAD) |
 | PIC16F152xx | 16F15213, 15214, 15223, 15224, 15243, 15244 | PIC16 enhanced | |
-| PIC16F153xx | 16F15313, 15323, 15324, 15325, 15344, 15345, 15354, 15355, 15356, 15375, 15376, 15385, 15386 and the **LF** variants 16LF15313 … 16LF15386 | PIC16 enhanced | Timers 0/1/2, CCP1/2, PWM3-6, EUSART (one on the 15313 and 15323, two on the others), MSSP (one up to the 15345, two on the 15354 and larger), the simple 10-bit ADC, the watchdog, program flash self-write with the application / boot block / SAF write protection (`[A172]`); no data EEPROM. The comparators, CLC, NCO, CWG, DAC and ZCD are plain storage, as on the PIC16F183xx. `docs/FACTS-SIM.md` `[A170]` |
+| PIC16F153xx | 16F15313, 15323, 15324, 15325, 15344, 15345, 15354, 15355, 15356, 15375, 15376, 15385, 15386 and the **LF** variants 16LF15313 … 16LF15386 | PIC16 enhanced | Timers 0/1/2, CCP1/2, PWM3-6, EUSART (one on the 15313 and 15323, two on the others), MSSP (one up to the 15345, two on the 15354 and larger), the simple 10-bit ADC, the watchdog, program flash self-write with the application / boot block / SAF write protection (`[A172]`); no data EEPROM. The comparators C1/C2 are modelled (`[A173]`); CLC, NCO, CWG, DAC and ZCD are plain storage, as on the PIC16F183xx. `docs/FACTS-SIM.md` `[A170]` |
 | PIC16F171xx | 16F17126, 16F17146 | PIC16 enhanced | |
 | PIC16F180x6 | 16F18056, 16F18076 | PIC16 enhanced | |
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |
@@ -719,7 +719,7 @@ The simulator does not model voltages here; it returns the code you give (limite
 
 ## Analogue pin voltage: `[[analog]]`
 
-The voltage on a pin, for the comparators (PIC18-Q10, PIC18-Q41, and PIC16F131xx, 132xx and 171xx).
+The voltage on a pin, for the comparators (PIC18-Q10, PIC18-Q41, and PIC16F131xx, 132xx, 153xx and 171xx).
 
 ```toml
 [[analog]]
@@ -847,7 +847,7 @@ See section 8.
 | `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes | yes (`channel` is the AN number) |
 | `[[led]]`, `[[oled]]` | yes | yes | yes | yes | **no** |
 | `[[i2c]]`, `[[spi]]` | yes | yes | yes | **no** | **no** |
-| `[[analog]]` (comparators) | yes | yes | — | PIC16F131xx, 132xx and 171xx (an error on any other part) | **no** |
+| `[[analog]]` (comparators) | yes | yes | — | PIC16F131xx, 132xx, 153xx and 171xx (an error on any other part) | **no** |
 | `[[mclr]]` | yes | yes | yes | **no** | **no** |
 | `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) | **no** |
 
@@ -942,7 +942,7 @@ Models exist for the following; a register of anything else is plain storage tha
 | I2C host | via MSSP | yes | via MSSP | — |
 | CCP1/2 and PWM3/4 | yes | CCP1 capture, compare and PWM; standalone 16-bit PWM1–3 (see below) | CCP1 to CCP5, PWM mode only (single output) | CCP1 to CCP4 (capture, compare, standard PWM) on PIC16F131xx, 132xx, 152xx, 153xx, 171xx and 183xx; standalone 10-bit PWM on 131xx, 152xx, 153xx (PWM3-6), 180x6 and 183xx; standalone two-output 16-bit PWM1/2 on 171xx and 132xx (see below) |
 | CWG1 | yes | yes, with source limits below | — | — |
-| Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | PIC16F131xx, 132xx, 171xx: C1/C2 with pin voltages from `[[analog]]`, FVR_Buffer2, POL, INTP/INTN, output on a pin through `RxyPPS`, wake from Sleep; no DAC or op-amp input, SYNC or hysteresis |
+| Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | PIC16F131xx, 132xx, 153xx, 171xx: C1/C2 with pin voltages from `[[analog]]`, FVR_Buffer2, POL, INTP/INTN, output on a pin through `RxyPPS`, wake from Sleep; no DAC or op-amp input, SYNC or hysteresis |
 | CLC1–CLC8 | yes | CLC1–CLC4 through CLCSELECT | — | — |
 | CLB (PIC16F131xx, 132xx) | — | — | — | yes: 32 BLEs, input edge detectors, 3-bit counter, software inputs and outputs, PPS outputs and interrupts, driven by a `[clb]` netlist in the stimulus file (section 7); the Synthesizer's bitstream is not read; no clock, gate or trigger connections to other peripherals |
 | Watchdog (windowed on Q10 and Q41) and the resets it causes | yes | yes | yes: WDTEN, SWDTEN, configuration postscaler | yes: windowed WWDT (PIC16F131xx, PIC16F132xx, PIC16F153xx, PIC16F171xx) or single-register WDT (PIC16F152xx, PIC16F183xx, PIC16F180x6) |
@@ -957,7 +957,7 @@ Where this table says "—", `docs/FACTS-SIM.md` documents no model for that per
 
 **Not modelled anywhere:** the pin waveforms and an external clock of synchronous EUSART mode (its register-level behaviour with byte stimuli is modelled), input thresholds, oscillator trim and fail-safe clock monitoring, and the glitch-free pause of a K22 clock switch (the start-up and PLL lock delays of a switch are modelled; `CSWEN` and `CSWHOLD` are honoured), brown-out, `LVP` and code protection (which only restricts external programmers, so it has no simulated effect), and flash write protection except on the PIC16F153xx (`[A172]`). Doze and Idle are modelled (the Doze paragraph below). Idle is modelled: with `IDLEN` set (in `CPUDOZE`, or in `OSCCON` on the PIC18 K22 parts) `SLEEP` halts the CPU and the peripheral clocks run on; an interrupt or a watchdog time-out ends it.
 
-**The PIC16F153xx.** The 26 parts (PIC16F and PIC16LF 15313 to 15386) run on the same PIC16 core as the F152xx and F183xx and share their timer, ADC and EUSART/MSSP models. What is specific to them (`docs/FACTS-SIM.md` `[A170]`, `[A172]`): the `RxyPPS` output codes (CCP1/2 09h/0Ah, PWM3-6 0Bh-0Eh, EUSART1 TX 0Fh, EUSART2 TX 11h, comparator outputs 13h/14h, SCL/SDA 15h-18h) and the receive pins `RX1DTPPS`/`RX2DTPPS`; an oscillator whose `RSTOSC` selects the 32 MHz HFINTOSC (000), the 16 MHz HFINTOSC with the 2x PLL (001), the 1 MHz clock (110) or the LFINTOSC (101), with `OSCFRQ` 1, 2, 4, 8, 12, 16 or 32 MHz; a windowed watchdog; `FVRRDY` always 1; and write protection of the boot block (`BBEN`, `BBSIZE`, `WRTB`), the storage area flash (`SAFEN`, `WRTSAF`) and the application block (`WRTAPP`): an erase or row write to a protected address changes nothing, clears `WR` and sets `WRERR`. The comparators, CLC, NCO, CWG, DAC and ZCD are plain storage, and `[[analog]]` is an error on these parts.
+**The PIC16F153xx.** The 26 parts (PIC16F and PIC16LF 15313 to 15386) run on the same PIC16 core as the F152xx and F183xx and share their timer, ADC and EUSART/MSSP models. What is specific to them (`docs/FACTS-SIM.md` `[A170]`, `[A172]`): the `RxyPPS` output codes (CCP1/2 09h/0Ah, PWM3-6 0Bh-0Eh, EUSART1 TX 0Fh, EUSART2 TX 11h, comparator outputs 13h/14h, SCL/SDA 15h-18h) and the receive pins `RX1DTPPS`/`RX2DTPPS`; an oscillator whose `RSTOSC` selects the 32 MHz HFINTOSC (000), the 16 MHz HFINTOSC with the 2x PLL (001), the 1 MHz clock (110) or the LFINTOSC (101), with `OSCFRQ` 1, 2, 4, 8, 12, 16 or 32 MHz; a windowed watchdog; `FVRRDY` always 1; and write protection of the boot block (`BBEN`, `BBSIZE`, `WRTB`), the storage area flash (`SAFEN`, `WRTSAF`) and the application block (`WRTAPP`): an erase or row write to a protected address changes nothing, clears `WR` and sets `WRERR`. Their comparators C1/C2 (`CMxCON0/1`, `CMxNCH`, `CMxPCH`, `CMOUT`, output codes 13h and 14h) work as on the F131xx/132xx/171xx with the 153xx pin maps (`[A173]`): the 15313 to 15345 take CxIN0+ from RA0 (C1) or RC0 (C2) and CxIN0-…CxIN3- from RA1, RC1 (RA4 on the 8-pin 15313), RC2 and RC3; the 15354 and larger take CxIN0+ from RA2, CxIN1+ from RA3 (C1) or RB0 (C2) and CxIN0-…CxIN3- from RA0, RA1, RB3 and RB1. The CLC, NCO, CWG, DAC and ZCD are plain storage; a comparator that reads the DAC (`PCH = 101`) sees 0 V with a note.
 
 **Doze.** With `CPUDOZE.DOZEN` set the CPU executes one instruction cycle in N (N = 2, 4 ... 256 from `DOZE<2:0>`) while the peripherals keep the system clock, so each instruction of c cycles takes c x N cycles on the stopwatch, and an interrupt is looked for only between instructions (latency grows with N). `ROI` clears `DOZEN` when an interrupt is taken or ends Idle, `DOE` sets it again at `RETFIE`. PIC16 and PIC18 parts that have `CPUDOZE`; MDB does not model Doze, so this follows the data sheets (`[A171]`).
 

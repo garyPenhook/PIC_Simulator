@@ -743,12 +743,14 @@ impl Pic16 {
                 p.mssps.push(q);
             }
         }
-        // Comparators of the families whose CMxNCH/CMxPCH select tables the pin map below follows (DS40002519D, DS40002686B,
+        // Comparators of the families whose CMxNCH/CMxPCH select tables the pin maps follow (DS40002519D, DS40002686B, 153xx `[A173]`,
         // DS40002343F); the PIC16F180xx and 183xx have other registers and stay unmodelled.
-        if ["PIC16F131", "PIC16F132", "PIC16F171"].iter().any(|f| name.starts_with(f)) {
+        if ["PIC16F131", "PIC16F132", "PIC16F171", "PIC16F153"].iter().any(|f| name.starts_with(f)) {
             for n in 1..=2u8 {
                 if let Some(mut c) = Cmp::find(dev, n) && [c.con0, c.con1, c.nch, c.pch].iter().all(|&a| a < MEM) {
-                    c.sig = 0x18 + n; // C1OUT 0x19, C2OUT 0x1A in the RxyPPS table
+                    if !name.starts_with("PIC16F153") {
+                        c.sig = 0x18 + n; // C1OUT 0x19, C2OUT 0x1A in the RxyPPS table (the 153xx: 0x13, 0x14, set by `find`)
+                    }
                     let i = p.cmps.len() as u8;
                     for (sub, a) in [c.con0, c.con1, c.nch, c.pch].into_iter().enumerate() {
                         p.core[a] = true;
@@ -1845,7 +1847,7 @@ impl Pic16 {
         let con = self.mem[c.con0];
         let off = c.md.is_some_and(|(a, m)| self.mem[a] & m != 0);
         let core = con & 0x80 != 0 && !off && {
-            let (p, n) = (c.positive16(self.mem[c.pch]), c.negative16(self.mem[c.nch], self.has_port(b'C')));
+            let (p, n) = (c.pos_in(self.mem[c.pch]), c.neg_in(self.mem[c.nch], self.has_port(b'C')));
             self.cmp_volts(p, now) > self.cmp_volts(n, now)
         };
         core != (con & 0x10 != 0)
@@ -1856,7 +1858,7 @@ impl Pic16 {
         let c = &self.cmps[i];
         let (con0, con1, flag, n) = (c.con0, c.con1, c.flag, c.n);
         if self.mem[con0] & 0x80 != 0 {
-            let (p, q) = (c.positive16(self.mem[c.pch]), c.negative16(self.mem[c.nch], self.has_port(b'C')));
+            let (p, q) = (c.pos_in(self.mem[c.pch]), c.neg_in(self.mem[c.nch], self.has_port(b'C')));
             if p == cmp::Src::Dac || q == cmp::Src::Dac {
                 self.notes.insert(format!("C{n}: a DAC or op-amp input is not modelled; it reads 0 V"));
             }
