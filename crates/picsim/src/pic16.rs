@@ -212,6 +212,8 @@ pub struct Pic16 {
     idle: bool,
     /// CPUDOZE, on the parts that have it.
     a_cpudoze: Option<usize>,
+    /// PIC16(L)F153xx: its flash write protection is modelled (`periph::nvm16::WriteProt`).
+    f153: bool,
     /// The instruction after SLEEP always runs before an interrupt is taken (12.7 p.113).
     no_irq: bool,
     /// A peripheral set a flag that made a request (PIE & PIR, PEIE for the other groups) pending since the previous
@@ -453,6 +455,7 @@ impl Pic16 {
             sleeping: false,
             idle: false,
             a_cpudoze: dev.find_sfr("CPUDOZE").map(|s| s.addr as usize),
+            f153: dev.device.name.replacen("PIC16LF", "PIC16F", 1).starts_with("PIC16F153"),
             no_irq: false,
             irq_new: false,
             irq_new_by: Vec::new(),
@@ -1305,10 +1308,11 @@ impl Pic16 {
                     self.sync_nvm();
                     let (now, v) = (self.cycles, v & self.implemented[a]);
                     let wrtd = self.cfg.get("WRTD") == Some(0);
+                    let wp = crate::periph::nvm16::WriteProt::of(&self.cfg, self.f153, self.prog.len() / 2);
                     let f = self.board.effective_fosc_mhz();
                     if let Some(n) = self.nvm.as_mut() {
                         n.fosc_mhz = f;
-                        self.extra += n.write(k, v, now, &mut self.mem, &mut self.prog, wrtd, &mut self.notes);
+                        self.extra += n.write(k, v, now, &mut self.mem, &mut self.prog, wrtd, wp, &mut self.notes);
                     }
                     self.sync_nvm();
                 } else if let Some((i, sub)) = self.mssp_reg[a] {

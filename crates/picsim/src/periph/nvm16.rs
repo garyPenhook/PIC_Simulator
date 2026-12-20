@@ -46,12 +46,46 @@
 //!   stall (a Reset inside the stall finds the operation done). A latch load (LWLO = 1) takes no time and sets no NVMIF. An erase
 //!   does not clear the latches (15.1.2.3 p.159; the Important box on p.162 says every write or erase does; the library loads the
 //!   latches after the erase, so both read the same). A 0 -> 1 change in a row write ANDs with what is there, with a note.
-//!   Flash addresses beyond the program memory, the write protection (WRTn) and the User ID and configuration words are not
+//!   Flash addresses beyond the program memory, the write protection (WRTn, except on the PIC16F153xx `[A172]`) and the User ID and configuration words are not
 //!   modelled (a note, the operation is ignored).
 
 use super::{addr, Flag};
 use devdesc::Device;
 use std::collections::BTreeSet;
+
+/// The write-protected parts of the program flash of the PIC16F153xx (DS40001897C 4.2 p.29-30, Registers 5-4 p.80,
+/// Table 5-1 p.81, 13.3.8 p.168), as word-address ranges: the application block is everything outside the boot block and
+/// the storage area flash; WRTAPP, WRTB (only with BBEN = 0) and WRTSAF (only with SAFEN = 0) protect them. The boot block is
+/// 512 words for BBSIZE = 111, 1024 for 110, 2048 for 101, 4096 for 100 and 8192 below, at most half the flash; the SAF is
+/// the last 128 words.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteProt {
+    boot: (usize, usize, bool),
+    saf: (usize, usize, bool),
+    app: (usize, usize, bool),
+}
+
+impl WriteProt {
+    /// `None` for a part whose block layout the simulator has not read from a data sheet.
+    pub fn of(cfg: &crate::config::Config, f153: bool, words: usize) -> Option<Self> {
+        if !f153 {
+            return None;
+        }
+        let bit = |n: &str| cfg.get(n).unwrap_or(1) != 0;
+        let boot = if cfg.get("BBEN") == Some(0) {
+            let sz = 512usize << (7 - cfg.get("BBSIZE").unwrap_or(7).clamp(4, 7) as usize);
+            sz.min(words / 2)
+        } else {
+            0
+        };
+        let saf = if cfg.get("SAFEN") == Some(0) { words.saturating_sub(128) } else { words };
+        Some(WriteProt { boot: (0, boot, !bit("WRTB")), saf: (saf, words, !bit("WRTSAF")), app: (boot, saf, !bit("WRTAPP")) })
+    }
+
+    pub fn protected(&self, word: usize) -> bool {
+        [self.boot, self.saf, self.app].iter().any(|&(a, b, p)| p && (a..b).contains(&word))
+    }
+}
 
 /// Hook sub-codes (the order of `regs`): 0 NVMCON1, 1 NVMCON2.
 const CON2: u8 = 1;
@@ -167,9 +201,9 @@ impl Nvm16 {
         }
     }
 
-    /// A write to NVMCON1 or NVMCON2 (`v` is already masked to the implemented bits); `wrtd` is the data write protect
+    /// A write to NVMCON1 or NVMCON2 (`v` is already masked to the implemented bits); `wp` the program flash write protection; `wrtd` is the data write protect
     /// (171xx WRTD = 0). Returns the cycles the CPU stalls.
-    pub fn write(&mut self, k: u8, v: u8, now: u64, mem: &mut [u8], prog: &mut [u8], wrtd: bool, notes: &mut BTreeSet<String>) -> u64 {
+    pub fn write(&mut self, k: u8, v: u8, now: u64, mem: &mut [u8], prog: &mut [u8], wrtd: bool, wp: Option<WriteProt>, notes: &mut BTreeSet<String>) -> u64 {
         if k == CON2 {
             (self.first, self.armed) = match (self.first, v) {
                 (_, 0x55) => (true, false),
@@ -213,6 +247,12 @@ impl Nvm16 {
                 mem[self.con1] = new;
                 return 0;
             };
+            // Write protection: an erase or a row write (not a latch load, LWLO = 1) to a protected address changes nothing,
+            // clears WR and sets WRERR (DS40001897C 13.3.3 p.167, 13.3.8 p.168, Table 13-4).
+            if wp.is_some_and(|p| p.protected(w)) && (v & FREE != 0 || v & LWLO == 0) {
+                mem[self.con1] = new | WRERR;
+                return 0;
+            }
             let mut stall = 0;
             if v & FREE != 0 {
                 let b = w & !31;
