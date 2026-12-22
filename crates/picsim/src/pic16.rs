@@ -1385,6 +1385,7 @@ impl Pic16 {
         for &(reg, pi, bit) in &self.pps_out {
             if pi != i { continue; }
             let code = self.mem[reg] & self.implemented[reg];
+            if code == 0 { continue; } // LATxy: no peripheral has output code 0
             if let Some((k, _)) = self.uart_pins.iter().enumerate().find(|(_, p)| p.1 != 0 && p.1 == code) {
                 if self.uarts[k].tx_level(&self.mem, t).is_some() {
                     uart[k] |= 1 << bit;
@@ -1457,6 +1458,14 @@ impl Pic16 {
             // state as well as changes of the current and following clocks for two-cycle instructions.
             while h.len() > 2 && h[1].0 < self.cycles.saturating_sub(4) { h.pop_front(); }
         }
+    }
+
+    /// Whether `pin_times` has any cycle in it, without building the list: most instructions change no pin.
+    fn pins_moved(&self, from: u64, to: u64) -> bool {
+        // a port's history is in order of time, so only its newest entries need a look
+        self.pin_history.iter().any(|h| h.iter().rev().take_while(|e| e.0 > from).any(|e| e.0 <= to))
+            || !self.drive.is_empty() && self.drive.next_after(from).is_some_and(|t| t <= to)
+            || self.uarts.iter().any(|u| u.tx_times(from.saturating_sub(1), to.saturating_sub(1)).next().is_some())
     }
 
     fn pin_times(&self, from: u64, to: u64) -> Vec<u64> {
@@ -1666,10 +1675,28 @@ impl Pic16 {
         if self.ioc.is_empty() && self.int_pin.is_none() {
             return;
         }
-        let times = self.pin_times(from, now);
+        let moved = self.pins_moved(from, now);
+        if crate::periph::check_lazy() {
+            assert_eq!(moved, !self.pin_times(from, now).is_empty(), "pin changes in cycles {from}..={now}");
+        }
+        if moved {
+            self.ioc_edges(from, now);
+        }
+        // on every instruction: the program may have written the IOCxF bits
+        if let Some((r, b)) = self.iocif {
+            if self.ioc.iter().any(|&(_, f, ..)| self.mem[f] != 0) {
+                self.raise_flag((r, b));
+            } else {
+                self.mem[r] &= !b;
+            }
+        }
+    }
+
+    /// The pin changes after cycle `from`, up to `now`, for `ioc_scan`.
+    fn ioc_edges(&mut self, from: u64, now: u64) {
         // With MCLRE = 1 or LVP = 1 the MCLR pin has no port function and no IOC (Register 17.7.1 Important)
         let mclr_off = self.cfg.get("MCLRE") == Some(1) || self.cfg.get("LVP") == Some(1);
-        for t in times {
+        for t in self.pin_times(from, now) {
             for k in 0..self.ioc.len() {
                 let (pi, f, n, pp) = self.ioc[k];
                 let off = self.mclr_pin.filter(|&(q, _)| q == pi && mclr_off).map_or(0, |(_, m)| m);
@@ -1685,13 +1712,6 @@ impl Pic16 {
                         self.raise_flag(flag);
                     }
                 }
-            }
-        }
-        if let Some((r, b)) = self.iocif {
-            if self.ioc.iter().any(|&(_, f, ..)| self.mem[f] != 0) {
-                self.raise_flag((r, b));
-            } else {
-                self.mem[r] &= !b;
             }
         }
     }
@@ -3963,5 +3983,45 @@ impl clb::Ctx for Pic16 {
         let mut v: Vec<u64> = self.drive.times(from, to).collect();
         v.dedup();
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `pins_moved` is `pin_times` without the list, for a pin the program toggles, stimulus edges and a clock, and a UART's TX.
+    #[test]
+    fn pins_moved_agrees_with_pin_times() {
+        for part in ["16F17146", "16F15313", "16F18346"] {
+            let dev = Device::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../devices/{part}.toml"))).unwrap();
+            let at = |n: &str| dev.find_sfr(n).unwrap_or_else(|| panic!("{part}: no {n}")).addr;
+            let (lat, tris) = (at("LATA"), at("TRISA"));
+            let mut c = crate::machine16::Machine16::new(dev.clone()).unwrap().cpu;
+            c.write(tris, 0xFB);
+            c.drive.push(40, 0, 1, 1);
+            c.drive.push(41, 0, 1, 0);
+            c.drive.clock(0, crate::drive::Clock { pin: (b'A', 1), at: 100, period: 37, high: 5, until: Some(400) });
+            c.write(at("TX1STA"), 0x24); // TXEN, BRGH
+            c.write(at("RC1STA"), 0x80); // SPEN
+            c.write(at("TX1REG"), 0x55);
+            let (mut yes, mut no) = (0, 0);
+            for n in 0..600u32 {
+                if n % 23 == 0 {
+                    c.write(lat, ((n / 23 % 2) << 2) as u8);
+                }
+                c.step();
+                let now = c.cycles;
+                for from in now.saturating_sub(6)..=now {
+                    for to in from..=now + 2 {
+                        let moved = c.pins_moved(from, to);
+                        assert_eq!(moved, !c.pin_times(from, to).is_empty(), "{part}: {from}..={to}");
+                        if moved { yes += 1 } else { no += 1 }
+                    }
+                }
+            }
+            assert!(c.uarts[0].tx_times(0, u64::MAX).next().is_some(), "{part}: a character was sent");
+            assert!(yes > 100 && no > 100, "{part}: both answers were seen ({yes}, {no})");
+        }
     }
 }
