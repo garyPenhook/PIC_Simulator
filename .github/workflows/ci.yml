@@ -1,21 +1,20 @@
-name: CI
+# Shared build and test steps. linux.yml, windows.yml and macos.yml call this,
+# so each platform has its own status badge in the README.
+name: Build and test
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7

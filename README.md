@@ -1,5 +1,9 @@
 # PicSim — cycle-counting PIC16 / PIC18 / dsPIC33 simulator
 
+[![Linux](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/linux.yml?query=branch%3Amain)
+[![Windows](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/windows.yml?query=branch%3Amain)
+[![macOS](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/macos.yml/badge.svg?branch=main)](https://github.com/garyPenhook/PIC_Simulator/actions/workflows/macos.yml?query=branch%3Amain)
+
 PicSim simulates 8-bit Microchip **PIC16 and PIC18** microcontrollers and the 16-bit **dsPIC33CK64MC105**. It runs the `.hex` file your toolchain produces,
 counts instruction cycles, models the on-chip peripherals, and gives you a graphical debugger, a command-line runner for
 scripted tests and benchmarks, and editor debugging through the **Debug Adapter Protocol** (VS Code).
