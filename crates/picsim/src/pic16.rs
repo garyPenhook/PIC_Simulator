@@ -16,6 +16,7 @@ use crate::periph::ccp16::{self, Ccp16};
 use crate::periph::{pwm16::Pwm16, pwmq::PwmQ};
 use crate::periph::cmp::{self, Cmp};
 use crate::periph::clb::{self, Clb};
+use crate::periph::clc::{self, Clc};
 use crate::periph::nvm16::Nvm16;
 use crate::periph::uart::{self, Uart};
 use crate::periph::wdt::{self, Wdt};
@@ -343,6 +344,18 @@ pub struct Pic16 {
     cmp_reg: Vec<Option<(u8, u8)>>,
     a_cmout: Option<usize>,
     analog: Vec<(u64, u8, u8, f64)>,
+    /// CLC1-CLC4 (`periph/clc.rs`, `[A174]`-`[A176]`) and the family whose input table they use. Per address: the cell (`CLC_WINDOW`
+    /// for the CLCn registers that CLCSELECT banks) and the register (0-9 as `Clc::regs`, else CLCSELECT, CLCDATA).
+    clcs: Vec<Clc>,
+    clc_family: clc::Family16,
+    clc_reg: Vec<Option<(u8, u8)>>,
+    clc_select: Option<usize>,
+    clc_data: Option<usize>,
+    /// CLCIN0PPS-CLCIN3PPS.
+    clc_pins: [Option<usize>; 4],
+    /// The cycle the cells have been evaluated up to, and whether they had not settled then (a ring).
+    clc_scan: u64,
+    clc_ring: bool,
     pwmqs: Vec<PwmQ>,
     pwm_reg: Vec<Option<(u8, u8)>>, // instance, subregister (10-bit first, then 16-bit)
     ccptmrs: Option<usize>,
@@ -421,6 +434,11 @@ fn z(r: u8) -> u8 {
 fn sext(v: u32, bits: u32) -> i32 {
     ((v << (32 - bits)) as i32) >> (32 - bits)
 }
+
+/// `clc_reg`: not one cell's register, and the registers after `Clc::regs`.
+const CLC_WINDOW: u8 = 0xFF;
+const CLC_SELECT: u8 = 10;
+const CLC_DATA: u8 = 11;
 
 impl Pic16 {
     pub fn new(dev: &Device) -> Result<Pic16, String> {
@@ -527,7 +545,9 @@ impl Pic16 {
             wdt_simple: false,
             wdt_reg: vec![false; MEM],
             ccps: Vec::new(),
-            pwms: Vec::new(), pwm_sleep_last: 0, cmps: Vec::new(), cmp_reg: vec![None; MEM], a_cmout: None, analog: Vec::new(), pwmqs: Vec::new(), pwm_reg: vec![None; MEM],
+            pwms: Vec::new(), pwm_sleep_last: 0, cmps: Vec::new(), cmp_reg: vec![None; MEM], a_cmout: None, analog: Vec::new(),
+            clcs: Vec::new(), clc_family: clc::Family16::F171, clc_reg: vec![None; MEM], clc_select: None, clc_data: None, clc_pins: [None; 4], clc_scan: 0, clc_ring: false,
+            pwmqs: Vec::new(), pwm_reg: vec![None; MEM],
             ccptmrs: None,
             ccp_con: vec![None; MEM],
             ccp_data: vec![false; MEM],
@@ -924,6 +944,37 @@ impl Pic16 {
                 p.pwmqs.push(pwm);
             }
         }
+        let clc_name = dev.device.name.replacen("PIC16LF", "PIC16F", 1);
+        if let Some(f) = clc::Family16::of(&clc_name) {
+            let banked = addr("CLCSELECT").filter(|&a| a < MEM);
+            for n in 1..=4u8 {
+                let c = if banked.is_some() { Clc::find_q41(dev, n) } else { Clc::find(dev, n) };
+                if let Some(mut c) = c.filter(|c| c.regs().iter().all(|&a| a < MEM)) {
+                    c.sig = f.output_code(n);
+                    let i = if banked.is_some() { CLC_WINDOW } else { p.clcs.len() as u8 };
+                    for (sub, a) in c.regs().into_iter().enumerate() {
+                        p.core[a] = true;
+                        p.clc_reg[a] = Some((i, sub as u8));
+                    }
+                    p.clcs.push(c);
+                }
+            }
+            if !p.clcs.is_empty() {
+                p.clc_family = f;
+                p.clc_select = banked;
+                p.clc_data = addr("CLCDATA").filter(|&a| a < MEM);
+                for (a, sub) in [(p.clc_select, CLC_SELECT), (p.clc_data, CLC_DATA)] {
+                    if let Some(a) = a {
+                        p.core[a] = true;
+                        p.clc_reg[a] = Some((CLC_WINDOW, sub));
+                    }
+                }
+                p.clc_pins = std::array::from_fn(|k| addr(&format!("CLCIN{k}PPS")).filter(|&a| a < MEM));
+                for a in p.clc_pins.into_iter().flatten() {
+                    p.core[a] = true;
+                }
+            }
+        }
         // The CLB: PIC16F131xx (CLBPPSCON1-4) or PIC16F132xx (CLBSWOUTH/L, CLBDEBUG0, TRISxyPPS).
         if let (Some(con), Some(sl), Some(sm), Some(sh), Some(su), Some(clk)) =
             (addr("CLBCON"), addr("CLBSWINL"), addr("CLBSWINM"), addr("CLBSWINH"), addr("CLBSWINU"), addr("CLBCLK"))
@@ -1223,6 +1274,10 @@ impl Pic16 {
             }
             Tgt::Mem(a) => {
                 self.note(a);
+                if !self.is_sfr[a] {
+                    self.mem[a] = v & self.implemented[a] | self.ones[a];
+                    return; // RAM: none of the registers below
+                }
                 if self.model_reg(a) {
                     // the models see the old value up to now and the new one from the next sync
                     self.catch_up();
@@ -1300,6 +1355,8 @@ impl Pic16 {
                     }
                     self.cmp_update(usize::from(i), self.cycles);
                     self.publish_pins();
+                } else if let Some((i, sub)) = self.clc_reg[a] {
+                    self.clc_write(i, sub, a, v & self.implemented[a]);
                 } else if Some(a) == self.a_cmout {
                     // read only: the mirror of the OUT bits
                 } else if self.adc.as_ref().is_some_and(|x| x.con == a) {
@@ -1396,6 +1453,7 @@ impl Pic16 {
                 .or_else(|| self.pwms.iter().find(|p| p.code == code).map(|p| p.output(&self.mem)))
                 .or_else(|| self.pwmqs.iter().find_map(|p| p.output(code)))
                 .or_else(|| self.cmps.iter().find(|c| code != 0 && c.sig == code).map(|c| c.out))
+                .or_else(|| self.clcs.iter().find(|c| c.sig == code).map(|c| c.out))
                 .or_else(|| self.clb_pin_level(code))
                 .or_else(|| self.uart_pins.iter().enumerate().find(|(_, p)| p.1 != 0 && p.1 == code)
                     .and_then(|(k, _)| self.uarts[k].tx_level(&self.mem, t).map(|_| true)));
@@ -1456,7 +1514,8 @@ impl Pic16 {
             }
             // All edge consumers are synchronized at each instruction boundary. Keep the preceding
             // state as well as changes of the current and following clocks for two-cycle instructions.
-            while h.len() > 2 && h[1].0 < self.cycles.saturating_sub(4) { h.pop_front(); }
+            // Interrupt-on-change looks only at the end of the instruction, which Doze can make long.
+            while h.len() > 2 && h[1].0 < self.cycles.saturating_sub(4).min(self.ioc_at) { h.pop_front(); }
         }
     }
 
@@ -1680,7 +1739,17 @@ impl Pic16 {
             assert_eq!(moved, !self.pin_times(from, now).is_empty(), "pin changes in cycles {from}..={now}");
         }
         if moved {
+            // IOCIF is a data input of the CLC, and this scan comes after the instruction's sync, which saw the flags as they are
+            // here (the stored IOCIF bit may be older: the program can have cleared IOCxF in this instruction)
+            let any = |p: &Self| p.ioc.iter().any(|&(_, f, ..)| p.mem[f] != 0);
+            let before = any(self);
             self.ioc_edges(from, now);
+            if any(self) != before && self.clc_active() {
+                self.catch_up();
+                self.sync_clcs();
+                self.publish_pins();
+                self.due = 0;
+            }
         }
         // on every instruction: the program may have written the IOCxF bits
         if let Some((r, b)) = self.iocif {
@@ -1748,7 +1817,7 @@ impl Pic16 {
         }
         let v = v & self.implemented[a];
         self.mem[a] = v;
-        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && !self.cmps.iter().any(|c| c.sig == v) && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
+        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && !self.cmps.iter().any(|c| c.sig == v) && !self.clcs.iter().any(|c| c.sig == v) && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
             self.notes.insert("this RxyPPS output source is not modelled on PIC16 parts; the pin shows its latch".into());
         }
     }
@@ -1834,8 +1903,22 @@ impl Pic16 {
         }
     }
 
-    /// Bring every timer to the current cycle.
+    /// Bring every peripheral to the current cycle. While a logic cell is on, the cycles of a longer instruction (two cycles, or
+    /// Doze) are taken one by one: a pulse inside it clocks a cell, and a cell's own pulse reaches its pin `[A175]`. Nothing
+    /// happens before `due`, so a skipped span is not gone through.
     fn sync_timers(&mut self) {
+        if self.clc_active() {
+            let now = self.cycles;
+            for c in (self.clc_scan + 1).max(self.due.min(now))..now {
+                self.cycles = c;
+                self.sync_models();
+            }
+            self.cycles = now;
+        }
+        self.sync_models();
+    }
+
+    fn sync_models(&mut self) {
         self.publish_pins();
         self.sync_uarts();
         self.sync_captures(); // before the timers move on: a capture reads the count at its edge
@@ -1852,6 +1935,7 @@ impl Pic16 {
         for i in 0..self.t2.len() {
             self.sync_t2(i);
         }
+        self.sync_clcs(); // last: the outputs of the peripherals above are its inputs
         self.publish_pins();
     }
 
@@ -1928,6 +2012,196 @@ impl Pic16 {
         for i in 0..self.cmps.len() {
             self.cmp_update(i, self.cycles);
         }
+        self.publish_pins();
+    }
+
+    // ----- CLC1-CLC4 (`periph/clc.rs`) ------------------------------------------------------------------------
+
+    /// Some cell is enabled, or was at the last evaluation.
+    fn clc_active(&self) -> bool {
+        self.clcs.iter().any(|c| c.on || c.out || c.bank.map_or_else(|| self.mem[c.con], |b| b[0]) & 0x80 != 0)
+    }
+
+    /// The level of data input `code` at cycle `t`; `None` for a source that is not modelled. The CLCIN pins and the EUSART's TX
+    /// line are looked at in the cycle `t` itself, the outputs of the other peripherals as they are now.
+    fn clc_input(&self, code: u8, t: u64) -> Option<bool> {
+        use clc::Src16;
+        match self.clc_family.source(code)? {
+            // an input selection that names no pin of the part reads low
+            Src16::Pin(n) => Some(self.clc_pins[usize::from(n)].and_then(|r| self.pps_input_at(r, t)).unwrap_or(false)),
+            Src16::Ccp(n) => self.ccps.iter().find(|c| c.n == n).map(|c| c.out),
+            Src16::Pwm(code) => self.pwms.iter().find(|p| p.code == code).map(|p| p.output(&self.mem)).or_else(|| self.pwmqs.iter().find_map(|p| p.output(code))),
+            Src16::Cmp(n) => self.cmps.iter().find(|c| c.n == n).map(|c| c.out),
+            Src16::Clc(n) => self.clcs.iter().find(|c| c.n == n).map(|c| c.out),
+            // as on a pin, the line follows one cycle after the edge (`port_levels_at`)
+            Src16::Tx(n) => self.uarts.iter().find(|u| u.num == n).map(|u| u.tx_level(&self.mem, t.saturating_sub(1)).unwrap_or(false)),
+            // read only and the OR of the IOCxF bits: not the stored bit, which a write to PIR0 drops until `ioc_scan`
+            Src16::Iocif => self.iocif.map(|_| self.ioc.iter().any(|&(_, f, ..)| self.mem[f] != 0)),
+        }
+    }
+
+    /// What cell `i` holds after an evaluation at cycle `t`: (enabled, flip-flop, clock gate, output).
+    fn clc_next(&mut self, i: usize, t: u64) -> (bool, bool, bool, bool) {
+        let c = &self.clcs[i];
+        let (n, was_on, q0, clk0) = (c.n, c.on, c.q, c.clk);
+        let r = c.bank.unwrap_or_else(|| c.regs().map(|a| self.mem[a]));
+        if r[0] & 0x80 == 0 || c.md.is_some_and(|(a, m)| self.mem[a] & m != 0) {
+            return (false, false, false, false);
+        }
+        let mut d = [false; 4];
+        for (k, dk) in d.iter_mut().enumerate() {
+            if r[6..10].iter().any(|&g| g >> (2 * k) & 3 != 0) {
+                *dk = self.clc_input(r[2 + k], t).unwrap_or_else(|| {
+                    self.notes.insert(format!("CLC{n} data input {} (a clock, timer, serial, NCO, ZCD, CWG or reserved source) is not modelled; it reads low", r[2 + k]));
+                    false
+                });
+            }
+        }
+        let g: [bool; 4] = std::array::from_fn(|y| clc::gate(r[6 + y], r[1] >> y & 1 != 0, d));
+        let q = clc::logic(r[0] & 7, g, was_on && q0, if was_on { clk0 } else { g[0] });
+        (true, q, g[0], q != (r[1] & 0x80 != 0))
+    }
+
+    /// Put an evaluation in cell `i`; true when its output or its flip-flop changed. The registers follow in `clc_eval`.
+    fn clc_put(&mut self, i: usize, (on, q, clk, out): (bool, bool, bool, bool)) -> bool {
+        let c = &mut self.clcs[i];
+        let changed = (c.q, c.out) != (q, out);
+        (c.on, c.q, c.clk, c.out) = (on, q, clk, out);
+        changed
+    }
+
+    /// Settle the cells with their inputs at cycle `t` `[A175]`: first those without a state (AND-OR, OR-XOR, AND, off), so that
+    /// what they pass through on the way is seen by no one; then the latches and flip-flops, all at once from the outputs before
+    /// the step (cells on a common clock shift), except that of those in `slow` only one changes in a step, in turn; and again until
+    /// none changes. `swing` gets the cells that still changed in the second half of the steps, `edges` collects the
+    /// rising and falling outputs of the settled steps. `Some(false)`: a ring of cells without a state swings on, the others are
+    /// done; `None`: the latches and flip-flops do not come to rest.
+    fn clc_settle(&mut self, t: u64, slow: [bool; 4], swing: &mut [bool; 4], edges: &mut [(bool, bool); 4]) -> Option<bool> {
+        let n = self.clcs.len();
+        let state: Vec<bool> = self.clcs.iter().map(|c| {
+            let con = c.bank.map_or_else(|| self.mem[c.con], |b| b[0]);
+            con & 0x80 != 0 && con & 7 >= 3
+        }).collect();
+        let mut seen: Vec<bool> = self.clcs.iter().map(|c| c.out).collect();
+        let (mut ring, mut turn) = (false, 0);
+        for step in 0..16 {
+            let mut still = false;
+            for _ in 0..8 {
+                still = false;
+                for i in (0..n).filter(|&i| !state[i]) {
+                    let v = self.clc_next(i, t);
+                    still |= self.clc_put(i, v);
+                }
+                if !still {
+                    break;
+                }
+            }
+            for (i, old) in seen.iter_mut().enumerate() {
+                let out = self.clcs[i].out;
+                if out != *old {
+                    if out { edges[i].0 = true } else { edges[i].1 = true }
+                    *old = out;
+                }
+            }
+            ring |= still;
+            let mut changed = false;
+            let next: Vec<_> = (0..n).map(|k| (turn + k) % n).filter(|&i| state[i]).map(|i| (i, self.clc_next(i, t))).collect();
+            let mut taken = false;
+            for (i, v) in next {
+                let c = &self.clcs[i];
+                let moves = (c.q, c.out) != (v.1, v.3);
+                if slow[i] && moves {
+                    if taken {
+                        continue; // its turn comes: it is looked at again with the outputs as they are then
+                    }
+                    (taken, turn) = (true, i + 1);
+                }
+                self.clc_put(i, v);
+                changed |= moves;
+                swing[i] |= moves && step >= 8;
+            }
+            if !changed {
+                return Some(!ring);
+            }
+        }
+        None
+    }
+
+    /// Evaluate the cells with their inputs at cycle `t`, then OUT, CLCDATA, and CLCxIF per INTP / INTN.
+    fn clc_eval(&mut self, t: u64) {
+        let before: Vec<_> = self.clcs.iter().map(|c| (c.on, c.q, c.clk, c.out)).collect();
+        let mut edges = [(false, false); 4];
+        let mut swing = [false; 4];
+        let mut settled = self.clc_settle(t, [false; 4], &mut swing, &mut edges);
+        if settled.is_none() {
+            // latches that feed each other can swing when they step at once: from the start again, those one at a time
+            for (i, v) in before.into_iter().enumerate() {
+                self.clc_put(i, v);
+            }
+            edges = [(false, false); 4];
+            settled = self.clc_settle(t, swing, &mut [false; 4], &mut edges);
+        }
+        self.clc_ring = settled != Some(true);
+        if self.clc_ring {
+            self.notes.insert("CLC: a loop of cells does not settle (a ring oscillator); its frequency is not modelled".into());
+        }
+        for (i, (rose, fell)) in edges.into_iter().enumerate().take(self.clcs.len()) {
+            let c = &mut self.clcs[i];
+            let con = c.bank.as_mut().map_or(&mut self.mem[c.con], |b| &mut b[0]);
+            *con = *con & !0x20 | u8::from(c.out) << 5;
+            let (con, bit, flag, out) = (*con, 1u8 << (c.n - 1), c.flag, c.out);
+            if let Some(a) = self.clc_data {
+                self.mem[a] = self.mem[a] & !bit | if out { bit } else { 0 };
+            }
+            if rose && con & 0x10 != 0 || fell && con & 0x08 != 0 {
+                self.raise_flag((flag.addr, flag.mask));
+            }
+        }
+    }
+
+    /// Evaluate the cells at the current cycle (`sync_timers` comes here in every cycle in which something may change).
+    fn sync_clcs(&mut self) {
+        self.clc_scan = self.cycles;
+        if self.clc_active() {
+            self.clc_eval(self.cycles);
+            self.clc_window();
+        }
+    }
+
+    /// The registers at the CLCn addresses are those of the cell CLCSELECT names; one it does not have reads 0.
+    fn clc_window(&mut self) {
+        let Some(s) = self.clc_select else { return };
+        let regs = self.clcs[0].regs();
+        let bank = self.clcs.get(usize::from(self.mem[s])).and_then(|c| c.bank).unwrap_or_default();
+        for (a, v) in regs.into_iter().zip(bank) {
+            self.mem[a] = v;
+        }
+    }
+
+    /// A write to a CLC register: OUT and CLCDATA are read only.
+    fn clc_write(&mut self, i: u8, sub: u8, a: usize, v: u8) {
+        self.sync_timers(); // up to now with the old settings
+        match sub {
+            CLC_DATA => return,
+            CLC_SELECT => {
+                self.mem[a] = v;
+                if usize::from(v) >= self.clcs.len() {
+                    self.notes.insert(format!("CLCSELECT = {v} selects no CLC of this part: its registers read 0 and writes are ignored"));
+                }
+            }
+            _ => {
+                let v = if sub == 0 { v & !0x20 | self.mem[a] & 0x20 } else { v };
+                if i != CLC_WINDOW {
+                    self.mem[a] = v;
+                } else if let Some(b) = self.clcs.get_mut(usize::from(self.mem[self.clc_select.unwrap()])).and_then(|c| c.bank.as_mut()) {
+                    b[usize::from(sub)] = v;
+                }
+                if self.clc_active() {
+                    self.clc_eval(self.cycles);
+                }
+            }
+        }
+        self.clc_window();
         self.publish_pins();
     }
 
@@ -2954,6 +3228,19 @@ impl Pic16 {
         for c in &mut self.cmps {
             (c.out, c.scan) = (false, self.cycles);
         }
+        // a Reset clears CLCxCON and CLCxPOL.POL and leaves the selections and gates (DS40002343F 30.3 p.374, 30.8.3 p.378);
+        // CLCSELECT is 0 again. The table of MCLR values above did the registers that are not banked.
+        for c in &mut self.clcs {
+            (c.on, c.q, c.clk, c.out) = (false, false, false, false);
+            if let Some(b) = c.bank.as_mut() {
+                (b[0], b[1]) = (0, b[1] & !0x80);
+            }
+        }
+        if let Some(a) = self.clc_data {
+            self.mem[a] = 0;
+        }
+        (self.clc_scan, self.clc_ring) = (self.cycles, false);
+        self.clc_window();
         for c in &mut self.ccps {
             (c.out, c.clear_at, c.edges, c.scan) = (false, None, 0, self.cycles);
             self.mem[c.con] &= !0x20;
@@ -3270,6 +3557,7 @@ impl Pic16 {
             || self.pwms.iter().any(|p| p.enabled(&self.mem))
             || self.pwmqs.iter().any(|p| p.enabled_regs(&self.mem))
             || self.adc.as_ref().is_some_and(Adc::busy)
+            || self.clc_ring
         {
             return soon;
         }
@@ -3350,7 +3638,7 @@ impl Pic16 {
     fn check_skip(&self) {
         let mut c = self.clone();
         c.catch_up();
-        let before = (c.mem.clone(), c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>());
+        let before = (c.mem.clone(), c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
         c.sync_timers();
         c.wdt_tick();
         for a in 0..c.mem.len() {
@@ -3358,8 +3646,8 @@ impl Pic16 {
                 panic!("lazy sync: skipping at cycle {} (due {}) missed a change of {} ({a:#06X}): {:#04X} -> {:#04X}", self.cycles, self.due, c.names[a].as_deref().unwrap_or("?"), before.0[a], c.mem[a]);
             }
         }
-        let after = (c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>());
-        assert!((before.1, before.2, before.3, before.4, before.5) == after && c.reset_req == self.reset_req, "lazy sync: skipping at cycle {} (due {}) missed a flag, a serial byte, a CCP output or a reset", self.cycles, self.due);
+        let after = (c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
+        assert!((before.1, before.2, before.3, before.4, before.5, before.6) == after && c.reset_req == self.reset_req, "lazy sync: skipping at cycle {} (due {}) missed a flag, a serial byte, a CCP output, a CLC or a reset", self.cycles, self.due);
     }
 
     pub fn step(&mut self) -> u32 {
@@ -3429,6 +3717,7 @@ impl Pic16 {
                 // With `lazy` it jumps to the next cycle a model may change something (`next_due`).
                 let adv = if self.lazy && self.enabled_irq_any() { self.next_due(true).saturating_sub(self.cycles).clamp(1, 1 << 16) } else { 1 };
                 self.cycles += self.to_horizon(adv);
+                self.due = self.cycles; // nothing happens before it
                 self.sync_timers();
                 return 1;
             } else {
@@ -3452,6 +3741,10 @@ impl Pic16 {
                 self.cycles += self.to_horizon(adv);
                 self.park_timers(); // Fosc/4 does not run in Sleep
                 self.sync_cmps(); // the comparators run in Sleep (DS40002519D 34.9)
+                self.sync_clcs(); // and so do the logic cells (DS40002343F 30.5 p.374)
+                if self.clc_active() {
+                    self.publish_pins();
+                }
                 self.sync_nvm(); // the EEPROM write has its own timer `[A117]`
                 let mut ev = Vec::new();
                 for u in &mut self.uarts {

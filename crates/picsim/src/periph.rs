@@ -30,7 +30,7 @@ mod board;
 mod ccp;
 pub(crate) mod ccp16;
 pub(crate) mod clb;
-mod clc;
+pub(crate) mod clc;
 mod crc;
 pub(crate) mod pwmq;
 pub(crate) mod pwm16;

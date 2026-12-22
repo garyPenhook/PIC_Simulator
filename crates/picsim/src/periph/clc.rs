@@ -21,6 +21,9 @@
 //! * `[A86]` Modelled inputs: the CLCIN0-7 pins (CLCINxPPS), CCP1/CCP2, PWM3/PWM4, CMP1/CMP2, CWG1A/CWG1B and the CLC outputs. The clocks,
 //!   timer overflows, EUSART/SPI lines, DSM, ZCD and IOC flag read low (note when a gate uses one).
 //! * `[A87]` Loops through combinational cells are iterated at most 8 times per instant; a ring that has not settled then is left as it is.
+//!
+//! The PIC16 parts have the same cell (`Pic16::sync_clcs` evaluates it); what differs is where the registers are, the data input
+//! table and the output codes: `Family16` below, `[A174]`-`[A176]` in docs/FACTS-SIM.md.
 
 use super::Flag;
 use devdesc::Device;
@@ -79,6 +82,87 @@ impl Clc {
             q: false,
             clk: false,
             on: false,
+        })
+    }
+}
+
+/// A CLC data input of a PIC16 part.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Src16 {
+    /// The pin CLCINnPPS selects.
+    Pin(u8),
+    Ccp(u8),
+    /// A PWM output, by its RxyPPS code.
+    Pwm(u8),
+    Cmp(u8),
+    Clc(u8),
+    /// TXn/CKn of an EUSART.
+    Tx(u8),
+    Iocif,
+}
+
+/// The PIC16 families by their CLC input table and output codes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family16 {
+    /// PIC16F171xx (DS40002343F Table 30-2 p.379); the PIC16F131xx (DS40002519D Table 28-2 p.307) and PIC16F132xx (DS40002686B
+    /// Table 28-2 p.349) number the sources they have the same way.
+    F171,
+    /// PIC16(L)F153xx: DS40001897C Table 31-2 p.346, the same in DS40001889E p.361, DS40001865F p.356, DS40001853E p.359, DS40001866E p.404.
+    F153,
+    /// PIC16F180x6: DS40002325C Table 28-2 p.296.
+    F180,
+    /// PIC16(L)F183xx: DS40001839E Table 21-1 p.222, DS40001799F Table 21-1 p.203, DS40001800E and DS40001795 Table 21-1.
+    F183,
+}
+
+impl Family16 {
+    /// `name` with "PIC16LF" already read as "PIC16F".
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match name.get(..8)? {
+            "PIC16F17" | "PIC16F13" => Self::F171,
+            "PIC16F15" => Self::F153, // the PIC16F152xx has no CLC
+            "PIC16F18" if name.starts_with("PIC16F180") => Self::F180,
+            "PIC16F18" => Self::F183,
+            _ => return None,
+        })
+    }
+
+    /// The RxyPPS code of CLCnOUT: 01h-04h (DS40002343F Table 18-2 p.202, DS40002519D p.188, DS40002686B p.207, DS40002325C p.170,
+    /// DS40001897C Table 15-4 p.190), 04h-07h on the PIC16F183xx (DS40001839E Register 13-2 p.163, DS40001799F p.145).
+    pub fn output_code(self, n: u8) -> u8 {
+        if self == Self::F183 { 3 + n } else { n }
+    }
+
+    /// The source of data input `code` (LCxDyS), or `None` for one that is reserved or not modelled.
+    pub fn source(self, code: u8) -> Option<Src16> {
+        use Src16::*;
+        Some(match (self, code) {
+            (_, 0..=3) => Pin(code),
+            (Self::F171, 20 | 21) => Ccp(code - 19),
+            (Self::F171, 22..=25) => Pwm(code - 22 + 0x0B), // PWM1S1P1 .. PWM2S1P2
+            (Self::F171, 31 | 32) => Cmp(code - 30),
+            (Self::F171, 34) => Iocif,
+            (Self::F171, 35..=38) => Clc(code - 34),
+            (Self::F171, 39 | 40) => Tx(code - 38),
+            (Self::F171, 47 | 48) => Pwm(code - 47 + 0x2C), // PWM1, PWM2 of the PIC16F131xx
+            (Self::F153, 15 | 16) => Ccp(code - 14),
+            (Self::F153, 17..=20) => Pwm(code - 17 + 0x0B), // PWM3 .. PWM6
+            (Self::F153, 22 | 23) => Cmp(code - 21),
+            (Self::F153, 25) => Iocif,
+            (Self::F153, 26..=29) => Clc(code - 25),
+            (Self::F153, 31) => Tx(1),
+            (Self::F153, 33) => Tx(2),
+            (Self::F180, 19 | 20) => Ccp(code - 18),
+            (Self::F180, 21..=23) => Pwm(code - 21 + 0x0B), // PWM3 .. PWM5
+            (Self::F180, 27) => Iocif,
+            (Self::F180, 28..=31) => Clc(code - 27),
+            (Self::F180, 32 | 33) => Tx(code - 31),
+            (Self::F183, 4..=7) => Clc(code - 3),
+            (Self::F183, 12..=15) => Ccp(code - 11),
+            (Self::F183, 16 | 17) => Pwm(code - 16 + 2), // PWM5, PWM6
+            (Self::F183, 22) => Tx(1),
+            (Self::F183, 27) => Iocif,
+            _ => return None,
         })
     }
 }
