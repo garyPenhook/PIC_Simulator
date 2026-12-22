@@ -31,8 +31,8 @@
 //! * `[A78]` A direction change of the full bridge (MODE[0] written while EN = 1) switches the static outputs at the next rising
 //!   edge and delays the turn-on of the new modulated output by DBR (forward to reverse) or DBF (reverse to forward).
 
+use super::clc::{Family16, Src16};
 use super::{addr, Flag};
-use crate::mem::DataMem;
 use devdesc::Device;
 
 /// Hook sub-codes (CWG0 + sub-code).
@@ -75,10 +75,62 @@ pub struct Cwg {
     dbf_buf: u8,
     /// LD seen set; the first falling edge came since.
     ld_fall: bool,
-    /// MODE[0] changed with EN = 1: the next rising edge is a direction change `[A78]`.
+    /// MODE[0] changed with EN = 1: the direction is still the old one, the next rising edge changes it `[A78]`.
     dir_chg: bool,
     /// Outputs that are tri-stated (bit y = CWG1A..D).
     pub hiz: u8,
+}
+
+/// The data input `code` (CWGxISM or CWGxDAT) of a PIC16 part; `None` when it is reserved or not modelled. Code 0 is the CWGxPPS pin.
+/// PIC16F171xx DS40002343F 26.14.4 p.319, 180x6 DS40002325C 23.14.4 p.252, 153xx DS40001889E Register 30-9 p.357 (the same in DS40001897C
+/// p.342), 183xx DS40001839E Register 20-4 p.215 (DS40001799F p.196, DS40001800E p.213, DS40001795 p.215).
+pub fn input16(f: Family16, n: u8, code: u8) -> Option<Src16> {
+    use Family16::*;
+    use Src16::*;
+    Some(match (f, code) {
+        (_, 0) => CwgPin(n),
+        (F183, 1 | 2) => Cmp(code),
+        (F183, 3..=6) => Ccp(code - 2),
+        (F183, 7 | 8) => Pwm(code - 5), // PWM5, PWM6 (RxyPPS codes 2, 3)
+        (F183, 10..=13) => Clc(code - 9),
+        (F183, _) => return None,
+        (_, 1 | 2) => Ccp(code),
+        (F171 | F153, 3..=6) => Pwm(code + 8), // PWM1S1P1 .. PWM2S1P2, PWM3 .. PWM6 (0Bh-0Eh)
+        (F180, 3..=5) => Pwm(code + 8),
+        (F180, 7) => Cmp(1),
+        (F180, 8..=11) => Clc(code - 7),
+        (F153, 8 | 9) => Cmp(code - 7),
+        (F153, 10..=13) => Clc(code - 9),
+        (F171, 12 | 13) => Cmp(code - 11),
+        (F171, 14..=17) => Clc(code - 13),
+        _ => return None,
+    })
+}
+
+/// The auto-shutdown source ASyE of a PIC16 part; `None` when it is reserved or not modelled (Timer2/4/6 postscaled).
+/// 171xx p.322, 180x6 p.255, 153xx Register 30-6 p.355 (DS40001897C p.340), 183xx Register 20-7 p.218 (DS40001799F p.199).
+pub fn shutdown16(f: Family16, n: u8, y: u8) -> Option<Src16> {
+    use Family16::*;
+    use Src16::*;
+    Some(match (f, y) {
+        (_, 0) => CwgPin(n),
+        (F171, 4 | 5) => Cmp(y - 3),
+        (F171, 6) => Clc(2),
+        (F171, 7) => Clc(4),
+        (F180, 4) => Cmp(1),
+        (F180, 5..=7) => Clc(y - 4),
+        (F153, 2 | 3) => Cmp(y - 1),
+        (F153, 4) => Clc(2),
+        (F183, 1 | 2) => Cmp(y),
+        (F183, 3) => Clc(2),
+        (F183, 4) => Clc(4),
+        _ => return None,
+    })
+}
+
+/// RxyPPS code of CWGnA; B, C and D follow. 05h, on the 183xx 08h and 10h (the PPS tables cited at `Family16::output_code`).
+pub fn code16(f: Family16, n: u8) -> u8 {
+    if f == Family16::F183 { 8 * n } else { 5 }
 }
 
 /// What `Cwg` wants the outputs to do: the new level (`None` = tri-state) and the delay in Fosc ticks before it applies.
@@ -88,21 +140,23 @@ pub struct Change {
 }
 
 impl Cwg {
-    pub fn find(dev: &Device) -> Option<Cwg> {
+    /// CWGn. The PIC16F153xx and 183xx call the clock and input registers CWGxCLKCON and CWGxDAT.
+    pub fn find(dev: &Device, n: u8) -> Option<Cwg> {
+        let a = |s: &str| addr(dev, &format!("CWG{n}{s}"));
         Some(Cwg {
-            md: super::pmd(dev, "CWG1MD"),
+            md: super::pmd(dev, &format!("CWG{n}MD")),
             q41: addr(dev, "ADCPCON").is_some(),
-            con0: addr(dev, "CWG1CON0")?,
-            con1: addr(dev, "CWG1CON1")?,
-            as0: addr(dev, "CWG1AS0")?,
-            as1: addr(dev, "CWG1AS1")?,
-            str_: addr(dev, "CWG1STR")?,
-            dbr: addr(dev, "CWG1DBR")?,
-            dbf: addr(dev, "CWG1DBF")?,
-            clk: addr(dev, "CWG1CLK")?,
-            ism: addr(dev, "CWG1ISM")?,
-            pps: addr(dev, "CWG1PPS"),
-            flag: Flag::find(dev, "CWG1IF")?,
+            con0: a("CON0")?,
+            con1: a("CON1")?,
+            as0: a("AS0")?,
+            as1: a("AS1")?,
+            str_: a("STR")?,
+            dbr: a("DBR")?,
+            dbf: a("DBF")?,
+            clk: a("CLK").or_else(|| a("CLKCON"))?,
+            ism: a("ISM").or_else(|| a("DAT"))?,
+            pps: a("PPS"),
+            flag: Flag::find(dev, &format!("CWG{n}IF"))?,
             inp: false,
             seq: false,
             started: false,
@@ -116,44 +170,55 @@ impl Cwg {
         })
     }
 
-    pub fn en(&self, m: &DataMem) -> bool {
-        m.mem[self.con0] & 0x80 != 0 && !super::pmd_off(m, self.md)
+    pub fn en(&self, m: &[u8]) -> bool {
+        m[self.con0] & 0x80 != 0 && !self.md.is_some_and(|(a, b)| m[a] & b != 0)
     }
 
-    fn mode(&self, m: &DataMem) -> u8 {
-        m.mem[self.con0] & 7
+    /// The mode in force: a direction change waits for the rising edge.
+    fn mode(&self, m: &[u8]) -> u8 {
+        m[self.con0] & 7 ^ u8::from(self.dir_chg)
     }
 
-    fn pol(&self, m: &DataMem, y: usize) -> bool {
-        m.mem[self.con1] >> y & 1 != 0
+    fn pol(&self, m: &[u8], y: usize) -> bool {
+        m[self.con1] >> y & 1 != 0
     }
 
     /// PPS output code of the PPS source the data input comes from (CCP1 = 5, CCP2 = 6, PWM3 = 7, PWM4 = 8), if modelled.
-    pub fn source(&self, m: &DataMem) -> Option<u8> {
+    pub fn source(&self, m: &[u8]) -> Option<u8> {
         if self.q41 {
-            return match m.mem[self.ism] & 15 {
-                1 => Some(5), 2..=7 => Some((m.mem[self.ism] & 15) + 4),
-                9 | 10 => Some((m.mem[self.ism] & 15) + 4),
-                12..=15 => Some((m.mem[self.ism] & 15) + 12), _ => None,
+            return match m[self.ism] & 15 {
+                1 => Some(5), 2..=7 => Some((m[self.ism] & 15) + 4),
+                9 | 10 => Some((m[self.ism] & 15) + 4),
+                12..=15 => Some((m[self.ism] & 15) + 12), _ => None,
             };
         }
-        match m.mem[self.ism] & 15 {
+        match m[self.ism] & 15 {
             n @ 1..=4 => Some(4 + n),
             n @ 5..=6 => Some(8 + n), // CMP1 = 0x0D, CMP2 = 0x0E
             _ => None,
         }
     }
 
-    pub fn shutdown(&self, m: &DataMem) -> bool {
-        m.mem[self.as0] & 0x80 != 0
+    pub fn shutdown(&self, m: &[u8]) -> bool {
+        m[self.as0] & 0x80 != 0
     }
 
-    fn steering(&self, m: &DataMem) -> bool {
+    /// The shutdown levels are in force.
+    fn overridden(&self, m: &[u8]) -> bool {
+        self.shutdown(m) || self.wait_rise
+    }
+
+    /// Output `y` going to `level` is an active output of a mode with a dead band: a turn-on that waits goes on waiting.
+    pub fn waits(&self, m: &[u8], y: usize, level: bool) -> bool {
+        self.en(m) && !self.overridden(m) && (2..=4).contains(&self.mode(m)) && level != self.pol(m, y)
+    }
+
+    fn steering(&self, m: &[u8]) -> bool {
         self.mode(m) < 2
     }
 
     /// The ideal (pre-polarity) data of A..D in the steady state of the present input.
-    fn data(&self, m: &DataMem) -> [bool; 4] {
+    fn data(&self, m: &[u8]) -> [bool; 4] {
         let i = self.inp;
         let go = i && self.started;
         match self.mode(m) {
@@ -165,7 +230,7 @@ impl Cwg {
                 [a, b, a, b]
             }
             5 => {
-                let (a, b) = (i && !self.seq, i && self.seq);
+                let (a, b) = (go && !self.seq, go && self.seq);
                 [a, b, a, b]
             }
             _ => [false; 4],
@@ -173,20 +238,20 @@ impl Cwg {
     }
 
     /// The level each output pin shows for `data` (`None` = tri-state), with steering, polarity and shutdown.
-    fn finals(&self, m: &DataMem, data: [bool; 4]) -> [Option<bool>; 4] {
+    fn finals(&self, m: &[u8], data: [bool; 4]) -> [Option<bool>; 4] {
         if !self.en(m) {
             return [Some(false); 4]; // [A75]
         }
         let stage = self.steering(m);
-        let shut = self.shutdown(m) || self.wait_rise;
-        let as0 = m.mem[self.as0];
-        let strv = if self.mode(m) == 1 { self.str_eff } else { m.mem[self.str_] };
+        let shut = self.overridden(m);
+        let as0 = m[self.as0];
+        let strv = if self.mode(m) == 1 { self.str_eff } else { m[self.str_] };
         let mut out = [None; 4];
         for (y, o) in out.iter_mut().enumerate() {
             let steered = strv >> y & 1 != 0;
             let pol = self.pol(m, y);
             *o = if stage && !steered {
-                Some(m.mem[self.str_] >> (4 + y) & 1 != 0) // OVRy, no polarity
+                Some(m[self.str_] >> (4 + y) & 1 != 0) // OVRy, no polarity
             } else if shut {
                 match as0 >> (if y % 2 == 0 { 2 } else { 4 }) & 3 {
                     3 => Some(true),
@@ -202,17 +267,21 @@ impl Cwg {
     }
 
     /// Present outputs without any edge (after a register write, EN, shutdown change).
-    pub fn now(&self, m: &DataMem) -> [Change; 4] {
+    pub fn now(&self, m: &[u8]) -> [Change; 4] {
         let f = self.finals(m, self.data(m));
         f.map(|level| Change { level, delay: 0 })
     }
 
     /// The input source changed to `new`. Returns the output changes and whether a pending (delayed) change must be dropped first.
-    pub fn edge(&mut self, m: &mut DataMem, new: bool) -> [Change; 4] {
-        m.mem[self.con1] = m.mem[self.con1] & !0x20 | u8::from(new) << 5;
+    pub fn edge(&mut self, m: &mut [u8], new: bool) -> [Change; 4] {
+        m[self.con1] = m[self.con1] & !0x20 | u8::from(new) << 5;
         let old = self.data(m);
         let was = self.inp;
         self.inp = new;
+        let turned = self.dir_chg && self.en(m) && new && !was;
+        if turned {
+            self.dir_chg = false;
+        }
         let mode = self.mode(m);
         let mut dly = [0u64; 4];
         if self.en(m) && new != was {
@@ -221,21 +290,21 @@ impl Cwg {
                     self.wait_rise = false;
                 }
                 if mode == 1 {
-                    self.str_eff = m.mem[self.str_] & 15; // only STR is synchronised
+                    self.str_eff = m[self.str_] & 15; // only STR is synchronised
                 }
                 if self.ld_fall {
                     // The buffers load at the rising edge that follows the first falling edge after LD was set.
-                    self.dbr_buf = m.mem[self.dbr] & 63;
-                    self.dbf_buf = m.mem[self.dbf] & 63;
+                    self.dbr_buf = m[self.dbr] & 63;
+                    self.dbf_buf = m[self.dbf] & 63;
                     self.ld_fall = false;
-                    m.mem[self.con0] &= !0x40;
+                    m[self.con0] &= !0x40;
                 }
                 self.started = true;
             } else {
-                if m.mem[self.con0] & 0x40 != 0 {
+                if m[self.con0] & 0x40 != 0 {
                     self.ld_fall = true;
                 }
-                if mode == 5 {
+                if mode == 5 && self.started && !self.overridden(m) {
                     self.seq = !self.seq; // the next pulse goes to the other output, from the falling edge on
                 }
             }
@@ -244,31 +313,31 @@ impl Cwg {
         let (r, f) = (u64::from(self.dbr_buf), u64::from(self.dbf_buf));
         if mode == 4 {
             dly = [r, f, r, f];
-        } else if (mode == 2 || mode == 3) && self.dir_chg && new {
+        } else if (mode == 2 || mode == 3) && turned {
             dly = if mode == 3 { [0, r, 0, 0] } else { [0, 0, 0, f] }; // [A78]
-            self.dir_chg = false;
         }
         let fin = self.finals(m, new_data);
+        let shut = self.overridden(m);
         let mut i = 0;
         fin.map(|level| {
             let y = i;
             i += 1;
-            let turn_on = !old[y] && new_data[y];
+            let turn_on = !shut && !old[y] && new_data[y]; // the override levels know no dead band (26.10.3)
             Change { level, delay: if turn_on { dly[y] } else { 0 } }
         })
     }
 
     /// EN went 0 -> 1 with the data input at `lvl` `[A74]`.
-    pub fn enable(&mut self, m: &mut DataMem, lvl: bool) {
+    pub fn enable(&mut self, m: &mut [u8], lvl: bool) {
         self.inp = lvl;
-        m.mem[self.con1] = m.mem[self.con1] & !0x20 | u8::from(lvl) << 5;
+        m[self.con1] = m[self.con1] & !0x20 | u8::from(lvl) << 5;
         self.seq = false;
         self.started = false;
         self.wait_rise = false;
         self.ld_fall = false;
         self.dir_chg = false;
-        self.str_eff = m.mem[self.str_] & 15;
-        m.mem[self.con0] &= !0x40; // LD cannot be set in the cycle that sets EN
+        self.str_eff = m[self.str_] & 15;
+        m[self.con0] &= !0x40; // LD cannot be set in the cycle that sets EN
         self.hiz = 0;
     }
 
@@ -286,8 +355,17 @@ impl Cwg {
         self.ld_fall = false;
     }
 
-    pub fn dir_change(&mut self) {
-        self.dir_chg = true;
+    /// MODE was written while EN = 1. The other full-bridge direction: a second change before the edge takes the first one back.
+    /// Synchronous steering starts with the STR in force.
+    pub fn mode_written(&mut self, m: &[u8], old: u8, new: u8) {
+        if new & 7 == 1 && old & 7 != 1 {
+            self.str_eff = m[self.str_] & 15;
+        }
+        if new & 6 != 2 {
+            self.dir_chg = false;
+        } else if (new ^ old) & 7 == 1 {
+            self.dir_chg = !self.dir_chg;
+        }
     }
 
     /// After a shutdown clear the outputs stay overridden until the next rising edge of the input.
@@ -301,8 +379,8 @@ impl Cwg {
     }
 
     /// DBR/DBF written with EN = 0: the buffers take the registers.
-    pub fn load_buffers(&mut self, m: &DataMem) {
-        self.dbr_buf = m.mem[self.dbr] & 63;
-        self.dbf_buf = m.mem[self.dbf] & 63;
+    pub fn load_buffers(&mut self, m: &[u8]) {
+        self.dbr_buf = m[self.dbr] & 63;
+        self.dbf_buf = m[self.dbf] & 63;
     }
 }

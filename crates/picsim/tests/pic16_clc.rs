@@ -338,7 +338,7 @@ fn comparator_ccp_and_iocif_are_inputs() {
 
 #[test]
 fn sources_that_are_not_modelled_read_low_with_a_note() {
-    for (part, dys) in [("16F17146", 4), ("16F18076", 25), ("16F15313", 38), ("16F18346", 8), ("16F13145", 22)] {
+    for (part, dys) in [("16F17146", 4), ("16F18076", 25), ("16F15313", 21), ("16F18346", 8), ("16F13145", 22)] {
         let mut m = machine(part, &NOPS);
         follow(&mut m, 1, dys, 0);
         assert!(!out(&mut m, 1));

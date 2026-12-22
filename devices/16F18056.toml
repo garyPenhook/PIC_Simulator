@@ -1223,7 +1223,7 @@ width = 8
 por = "xxxxxxxx"
 mclr = "uuuuuuuu"
 access = "nnnnnnnn"
-implemented = 192
+implemented = 255
 
 [[sfr.fields]]
 name = "RC0"
@@ -4767,7 +4767,7 @@ name = "CWG1DBR"
 addr = 1294
 width = 8
 por = "--000000"
-mclr = "--000000"
+mclr = "--uuuuuu"
 access = "--nnnnnn"
 implemented = 63
 module = "DOS-02485_wg_ecwg_v1_generic_A1"
@@ -4812,7 +4812,7 @@ name = "CWG1DBF"
 addr = 1295
 width = 8
 por = "--000000"
-mclr = "--000000"
+mclr = "--uuuuuu"
 access = "--nnnnnn"
 implemented = 63
 module = "DOS-02485_wg_ecwg_v1_generic_A1"
@@ -5011,10 +5011,10 @@ width = 1
 name = "CWG1AS1"
 addr = 1299
 width = 8
-por = "-0000000"
-mclr = "-0000000"
-access = "-nnnnnnn"
-implemented = 127
+por = "00000000"
+mclr = "00000000"
+access = "nnnnnnnn"
+implemented = 255
 module = "DOS-02485_wg_ecwg_v1_generic_A1"
 
 [[sfr.fields]]

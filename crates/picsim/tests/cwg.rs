@@ -148,6 +148,29 @@ fn forward_full_bridge_modulates_d_and_holds_a_active() {
     assert_eq!(d.iter().find(|e| !e.1 && e.0 > dr).unwrap().0 - dr, 32, "{d:?}");
 }
 
+/// 25.2.3.1: a new MODE[0] waits for the next rising edge; until then the outputs keep the old direction, and a write back cancels it.
+#[test]
+fn full_bridge_turns_at_the_next_rising_edge() {
+    let mut m = machine();
+    setup(&mut m, 0x82, |_| {});
+    let start = m.cpu.cycles;
+    let fell = |m: &mut Machine| {
+        while r(m, "PORTC") & 8 == 0 { m.cpu.step(); }
+        while r(m, "PORTC") & 8 != 0 { m.cpu.step(); }
+    };
+    w(&mut m, "ANSELC", 0);
+    fell(&mut m);
+    w(&mut m, "CWG1CON0", 0x83);
+    w(&mut m, "CWG1CON0", 0x82);
+    fell(&mut m); // still forward
+    w(&mut m, "CWG1CON0", 0x83);
+    run_for(&mut m, 20);
+    assert_eq!(r(&mut m, "PORTC") & 15, 1, "the old direction until the rising edge");
+    run_for(&mut m, 64);
+    assert_eq!(r(&mut m, "PORTC") & 13, 4, "C active, A and D not");
+    assert!(m.cpu.cycles < start + 400);
+}
+
 #[test]
 fn software_shutdown_drives_the_override_levels_sets_the_flag_and_waits_for_a_rising_edge() {
     let mut m = machine();
@@ -177,4 +200,27 @@ fn unmodelled_input_adds_a_note() {
     w(&mut m, "CWG1ISM", 0);
     w(&mut m, "CWG1CON0", 0x84);
     assert!(m.cpu.p.notes.iter().any(|n| n.contains("CWG1 data input")), "{:?}", m.cpu.p.notes);
+}
+
+/// After a shutdown with high overrides the first turn-on of A has its dead band: A is low from the rising edge on.
+#[test]
+fn the_first_turn_on_after_a_shutdown_has_its_dead_band() {
+    let mut m = machine();
+    setup(&mut m, 0x84, |m| {
+        w(m, "ANSELC", 0);
+        w(m, "CWG1DBR", 20); // 5 cycles
+    });
+    run_for(&mut m, 200);
+    w(&mut m, "CWG1AS0", 0xBC);
+    m.cpu.step(); // a write takes effect at the end of its cycle
+    assert_eq!(r(&mut m, "PORTC") & 15, 15);
+    while r(&mut m, "CWG1CON1") & 0x20 != 0 { m.cpu.step(); }
+    w(&mut m, "CWG1AS0", 0x3C);
+    m.cpu.step();
+    assert_eq!(r(&mut m, "PORTC") & 15, 15, "until the rising edge");
+    while r(&mut m, "CWG1CON1") & 0x20 == 0 { m.cpu.step(); }
+    run_for(&mut m, 2);
+    assert_eq!(r(&mut m, "PORTC") & 15, 0, "dead band");
+    run_for(&mut m, 4);
+    assert_eq!(r(&mut m, "PORTC") & 15, 5);
 }

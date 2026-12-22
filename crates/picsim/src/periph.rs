@@ -37,7 +37,7 @@ pub(crate) mod pwm16;
 mod crcq;
 pub(crate) mod wdt;
 pub(crate) mod cmp;
-mod cwg;
+pub(crate) mod cwg;
 mod flash;
 mod nvm;
 pub(crate) mod nvm16;
@@ -925,7 +925,7 @@ impl Periph {
                 hook(a, CMOUT_HOOK);
                 p.cmout = Some(a);
             }
-            if let Some(c) = Cwg::find(dev) {
+            if let Some(c) = Cwg::find(dev, 1) {
                 for (reg, sub) in [(c.con0, cwg::CON0), (c.con1, cwg::CON1), (c.as0, cwg::AS0), (c.as1, cwg::AS1), (c.str_, cwg::STR), (c.dbr, cwg::DBR), (c.dbf, cwg::DBF)] {
                     hook(reg, CWG0 + sub);
                 }
@@ -1417,7 +1417,7 @@ impl Periph {
             || !self.board.is_empty()
             || self.pwmqs.iter().any(|p| p.enabled(m))
             || self.clc_active(m)
-            || self.cwg.as_ref().is_some_and(|c| c.en(m))
+            || self.cwg.as_ref().is_some_and(|c| c.en(&m.mem))
             || self.mid_transfer()
         {
             return soon;
@@ -1622,7 +1622,7 @@ impl Periph {
                 self.pin_log.push((tick, self.ports[pi].letter, bit, new));
             }
         }
-        if self.cwg.as_ref().is_some_and(|c| c.source(m) == Some(code)) {
+        if self.cwg.as_ref().is_some_and(|c| c.source(&m.mem) == Some(code)) {
             self.cwg_edge(m, new, tick);
         }
         self.clc_eval(m, tick);
@@ -2150,7 +2150,7 @@ impl Periph {
             let before = m.mem[a0] & 0x80;
             self.cwg_sources(m, at);
             if m.mem[a0] & 0x80 != before {
-                let ch = self.cwg.as_ref().unwrap().now(m);
+                let ch = self.cwg.as_ref().unwrap().now(&m.mem);
                 self.cwg_apply(m, 4 * at, ch);
             }
         }
@@ -2194,6 +2194,7 @@ impl Periph {
             if c.delay == 0 {
                 self.set_sig(m, code, u8::from(l), tick);
             } else {
+                self.set_sig(m, code, u8::from(!l), tick); // inactive for the dead band, whatever a shutdown left there
                 self.sched.push(Sched { tick: tick + c.delay, code, act: u8::from(l), flag: None, pwm: false });
             }
         }
@@ -2211,7 +2212,7 @@ impl Periph {
         let (c1, c2) = if self.q41 { (0x08, 0x10) } else { (0x10, 0x20) };
         let active = as1 & 1 != 0 && pps.is_some_and(|r| !self.pps_pin(m, r, now)) || as1 & c1 != 0 && cmp_low(0) || as1 & c2 != 0 && cmp_low(1);
         let c = self.cwg.as_mut().unwrap();
-        if active && c.en(m) && m.mem[as0] & 0x80 == 0 {
+        if active && c.en(&m.mem) && m.mem[as0] & 0x80 == 0 {
             m.mem[as0] |= 0x80;
             c.flag.set(m);
             c.reset_seq();
@@ -2226,7 +2227,7 @@ impl Periph {
     /// The CWG data input went to `new` at `tick` (Fosc ticks).
     fn cwg_edge(&mut self, m: &mut DataMem, new: bool, tick: u64) {
         self.cwg_sources(m, tick / 4);
-        let ch = self.cwg.as_mut().unwrap().edge(m, new);
+        let ch = self.cwg.as_mut().unwrap().edge(&mut m.mem, new);
         self.cwg_apply(m, tick, ch);
     }
 
@@ -2242,17 +2243,15 @@ impl Periph {
                 if v & 0x80 == 0 {
                     c.disable();
                 } else if old & 0x80 == 0 {
-                    let lvl = c.source(m).is_some_and(|src| self.sig >> src & 1 != 0);
-                    c.enable(m, lvl);
+                    let lvl = c.source(&m.mem).is_some_and(|src| self.sig >> src & 1 != 0);
+                    c.enable(&mut m.mem, lvl);
                 } else {
                     if v & 0x40 != 0 && old & 0x40 == 0 {
                         c.ld_set();
                     }
-                    if (v ^ old) & 7 == 1 && v & 6 == 2 {
-                        c.dir_change();
-                    }
+                    c.mode_written(&m.mem, old, v);
                 }
-                if c.source(m).is_none() {
+                if c.source(&m.mem).is_none() {
                     self.notes.insert(if self.q41 { "CWG1 selected data input is not modelled; the CWG sees it low" } else { "CWG1 data input other than CCP1, CCP2, PWM3, PWM4, CMP1 and CMP2 is not modelled; the CWG sees it low" }.to_string());
                 }
                 if m.mem[self.cwg.as_ref().unwrap().clk] & 1 != 0 {
@@ -2297,7 +2296,7 @@ impl Periph {
                 let reg = if sub == cwg::DBR { c.dbr } else { c.dbf };
                 m.mem[reg] = v & 63;
                 if m.mem[c.con0] & 0x80 == 0 {
-                    c.load_buffers(m);
+                    c.load_buffers(&m.mem);
                 }
             }
             _ => unreachable!(),
@@ -2306,7 +2305,7 @@ impl Periph {
             if matches!(sub, cwg::CON0 | cwg::AS1) {
                 self.cwg_sources(m, now);
             }
-            let ch = self.cwg.as_ref().unwrap().now(m);
+            let ch = self.cwg.as_ref().unwrap().now(&m.mem);
             self.cwg_apply(m, tick + 3, ch);
         }
     }

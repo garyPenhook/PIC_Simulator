@@ -285,3 +285,30 @@ fn the_tris_bit_of_the_mclr_pin_is_read_only_one_where_it_exists() {
         assert_eq!(m.cpu.mem[0x70] & 0x08, bit3, "{part}");
     }
 }
+
+/// PORTC of the PIC16F153xx (DS40001897C p.181, DS40001889E p.190) and 180x6 had lost bits: every pin with a TRIS bit is in PORT.
+#[test]
+fn port_masks_cover_the_tris_masks() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices");
+    let mut seen = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("16") || name.ends_with(".expect") || path.extension().is_none_or(|x| x != "toml") {
+            continue;
+        }
+        let dev = Device::load(&path).unwrap();
+        for l in ["A", "B", "C", "D", "E"] {
+            if let (Some(p), Some(t)) = (dev.find_sfr(&format!("PORT{l}")), dev.find_sfr(&format!("TRIS{l}"))) {
+                assert_eq!(t.implemented.unwrap() & !p.implemented.unwrap(), 0, "{name} PORT{l}");
+                // every pin is an input after a power-on and after any other Reset (DS40001889E Register 14-18 p.190: R/W-1/1)
+                for (k, por) in [&t.por, &t.mclr].into_iter().enumerate() {
+                    let ones = por.bytes().fold(0u32, |v, c| v << 1 | u32::from(c == b'1'));
+                    assert_eq!(t.implemented.unwrap() & !ones, 0, "{name} TRIS{l} reset {k}: {por}");
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 100);
+}

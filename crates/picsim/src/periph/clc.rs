@@ -99,6 +99,10 @@ pub enum Src16 {
     /// TXn/CKn of an EUSART.
     Tx(u8),
     Iocif,
+    /// CWG1A, CWG1B: output 0, 1.
+    Cwg(u8),
+    /// The pin CWGnPPS selects (a source of the CWG only).
+    CwgPin(u8),
 }
 
 /// The PIC16 families by their CLC input table and output codes.
@@ -144,6 +148,7 @@ impl Family16 {
             (Self::F171, 34) => Iocif,
             (Self::F171, 35..=38) => Clc(code - 34),
             (Self::F171, 39 | 40) => Tx(code - 38),
+            (Self::F171, 45 | 46) => Cwg(code - 45),
             (Self::F171, 47 | 48) => Pwm(code - 47 + 0x2C), // PWM1, PWM2 of the PIC16F131xx
             (Self::F153, 15 | 16) => Ccp(code - 14),
             (Self::F153, 17..=20) => Pwm(code - 17 + 0x0B), // PWM3 .. PWM6
@@ -152,11 +157,13 @@ impl Family16 {
             (Self::F153, 26..=29) => Clc(code - 25),
             (Self::F153, 31) => Tx(1),
             (Self::F153, 33) => Tx(2),
+            (Self::F153, 38 | 39) => Cwg(code - 38),
             (Self::F180, 19 | 20) => Ccp(code - 18),
             (Self::F180, 21..=23) => Pwm(code - 21 + 0x0B), // PWM3 .. PWM5
             (Self::F180, 27) => Iocif,
             (Self::F180, 28..=31) => Clc(code - 27),
             (Self::F180, 32 | 33) => Tx(code - 31),
+            (Self::F180, 38 | 39) => Cwg(code - 38),
             (Self::F183, 4..=7) => Clc(code - 3),
             (Self::F183, 12..=15) => Ccp(code - 11),
             (Self::F183, 16 | 17) => Pwm(code - 16 + 2), // PWM5, PWM6

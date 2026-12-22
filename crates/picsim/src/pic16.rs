@@ -17,6 +17,7 @@ use crate::periph::{pwm16::Pwm16, pwmq::PwmQ};
 use crate::periph::cmp::{self, Cmp};
 use crate::periph::clb::{self, Clb};
 use crate::periph::clc::{self, Clc};
+use crate::periph::cwg::{self, Cwg};
 use crate::periph::nvm16::Nvm16;
 use crate::periph::uart::{self, Uart};
 use crate::periph::wdt::{self, Wdt};
@@ -356,6 +357,9 @@ pub struct Pic16 {
     /// The cycle the cells have been evaluated up to, and whether they had not settled then (a ring).
     clc_scan: u64,
     clc_ring: bool,
+    /// CWG1, CWG2 (`periph/cwg.rs`, `[A177]`-`[A179]`) and, per address, the module and register (`cwg::CON0`.., CWG_SEL).
+    cwgs: Vec<Cwg16>,
+    cwg_reg: Vec<Option<(u8, u8)>>,
     pwmqs: Vec<PwmQ>,
     pwm_reg: Vec<Option<(u8, u8)>>, // instance, subregister (10-bit first, then 16-bit)
     ccptmrs: Option<usize>,
@@ -434,6 +438,23 @@ fn z(r: u8) -> u8 {
 fn sext(v: u32, bits: u32) -> i32 {
     ((v << (32 - bits)) as i32) >> (32 - bits)
 }
+
+/// A CWG with its pins.
+#[derive(Clone)]
+struct Cwg16 {
+    n: u8,
+    /// RxyPPS code of CWGnA; B, C and D follow.
+    code: u8,
+    c: Cwg,
+    /// EN = 1 and CWGnMD = 0 at the last look.
+    on: bool,
+    /// The outputs CWGnA-D, and a turn-on that waits for its dead band: (cycle, level).
+    out: [bool; 4],
+    pend: [Option<(u64, bool)>; 4],
+}
+
+/// `cwg_reg`: CWGxCLK and CWGxISM.
+const CWG_SEL: u8 = 7;
 
 /// `clc_reg`: not one cell's register, and the registers after `Clc::regs`.
 const CLC_WINDOW: u8 = 0xFF;
@@ -546,7 +567,7 @@ impl Pic16 {
             wdt_reg: vec![false; MEM],
             ccps: Vec::new(),
             pwms: Vec::new(), pwm_sleep_last: 0, cmps: Vec::new(), cmp_reg: vec![None; MEM], a_cmout: None, analog: Vec::new(),
-            clcs: Vec::new(), clc_family: clc::Family16::F171, clc_reg: vec![None; MEM], clc_select: None, clc_data: None, clc_pins: [None; 4], clc_scan: 0, clc_ring: false,
+            clcs: Vec::new(), clc_family: clc::Family16::F171, clc_reg: vec![None; MEM], clc_select: None, clc_data: None, clc_pins: [None; 4], clc_scan: 0, clc_ring: false, cwgs: Vec::new(), cwg_reg: vec![None; MEM],
             pwmqs: Vec::new(), pwm_reg: vec![None; MEM],
             ccptmrs: None,
             ccp_con: vec![None; MEM],
@@ -975,6 +996,24 @@ impl Pic16 {
                 }
             }
         }
+        if let Some(f) = clc::Family16::of(&clc_name) {
+            for n in 1..=2u8 {
+                let Some(c) = Cwg::find(dev, n) else { continue };
+                let regs = [(c.con0, cwg::CON0), (c.con1, cwg::CON1), (c.as0, cwg::AS0), (c.as1, cwg::AS1), (c.str_, cwg::STR), (c.dbr, cwg::DBR), (c.dbf, cwg::DBF), (c.clk, CWG_SEL), (c.ism, CWG_SEL)];
+                if regs.iter().any(|r| r.0 >= MEM) {
+                    continue;
+                }
+                for (a, sub) in regs {
+                    p.core[a] = true;
+                    p.cwg_reg[a] = Some((p.cwgs.len() as u8, sub));
+                }
+                if let Some(a) = c.pps.filter(|&a| a < MEM) {
+                    p.core[a] = true;
+                }
+                p.clc_family = f;
+                p.cwgs.push(Cwg16 { n, code: cwg::code16(f, n), c, on: false, out: [false; 4], pend: [None; 4] });
+            }
+        }
         // The CLB: PIC16F131xx (CLBPPSCON1-4) or PIC16F132xx (CLBSWOUTH/L, CLBDEBUG0, TRISxyPPS).
         if let (Some(con), Some(sl), Some(sm), Some(sh), Some(su), Some(clk)) =
             (addr("CLBCON"), addr("CLBSWINL"), addr("CLBSWINM"), addr("CLBSWINH"), addr("CLBSWINU"), addr("CLBCLK"))
@@ -1213,6 +1252,11 @@ impl Pic16 {
                 if self.adc_reg[a] {
                     self.sync_adc();
                 }
+                if let Some((i, cwg::CON1)) = self.cwg_reg[a] {
+                    // IN is the level of the data input, whatever EN is (DS40002343F 26.14.2)
+                    self.sync_timers();
+                    return self.cwg_con1(usize::from(i));
+                }
                 if self.nvm_reg[a].is_some() {
                     self.sync_nvm();
                 }
@@ -1357,6 +1401,8 @@ impl Pic16 {
                     self.publish_pins();
                 } else if let Some((i, sub)) = self.clc_reg[a] {
                     self.clc_write(i, sub, a, v & self.implemented[a]);
+                } else if let Some((i, sub)) = self.cwg_reg[a] {
+                    self.cwg_write(usize::from(i), sub, a, v & self.implemented[a]);
                 } else if Some(a) == self.a_cmout {
                     // read only: the mirror of the OUT bits
                 } else if self.adc.as_ref().is_some_and(|x| x.con == a) {
@@ -1438,7 +1484,7 @@ impl Pic16 {
         let m = self.mclr_pin.filter(|&(k, _)| k == i).map_or(0, |(_, m)| m);
         let mut high = self.mem[p.lat];
         let mut uart = [0; 2];
-        let mut inverted = 0;
+        let (mut inverted, mut hiz) = (0, 0);
         for &(reg, pi, bit) in &self.pps_out {
             if pi != i { continue; }
             let code = self.mem[reg] & self.implemented[reg];
@@ -1454,13 +1500,18 @@ impl Pic16 {
                 .or_else(|| self.pwmqs.iter().find_map(|p| p.output(code)))
                 .or_else(|| self.cmps.iter().find(|c| code != 0 && c.sig == code).map(|c| c.out))
                 .or_else(|| self.clcs.iter().find(|c| c.sig == code).map(|c| c.out))
+                .or_else(|| self.cwgs.iter().find(|c| code.wrapping_sub(c.code) < 4).map(|c| {
+                    let y = code - c.code;
+                    hiz |= (c.c.hiz >> y & 1) << bit;
+                    c.out[usize::from(y)]
+                }))
                 .or_else(|| self.clb_pin_level(code))
                 .or_else(|| self.uart_pins.iter().enumerate().find(|(_, p)| p.1 != 0 && p.1 == code)
                     .and_then(|(k, _)| self.uarts[k].tx_level(&self.mem, t).map(|_| true)));
             if let Some(level) = level { high = high & !(1 << bit) | u8::from(level) << bit; }
         }
         let od = p.odcon.map_or(0, |a| self.mem[a]);
-        let output = (!tris | uart.iter().copied().fold(0, |a, b| a | b)) & self.implemented[p.tris] & self.implemented[p.port];
+        let output = (!tris | uart.iter().copied().fold(0, |a, b| a | b)) & !hiz & self.implemented[p.tris] & self.implemented[p.port];
         PinState {
             output, high, od, uart, inverted,
             // WPU is disabled for an output, including an open-drain output released high.
@@ -1746,7 +1797,7 @@ impl Pic16 {
             self.ioc_edges(from, now);
             if any(self) != before && self.clc_active() {
                 self.catch_up();
-                self.sync_clcs();
+                self.sync_logic();
                 self.publish_pins();
                 self.due = 0;
             }
@@ -1817,7 +1868,7 @@ impl Pic16 {
         }
         let v = v & self.implemented[a];
         self.mem[a] = v;
-        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && !self.cmps.iter().any(|c| c.sig == v) && !self.clcs.iter().any(|c| c.sig == v) && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
+        if v != 0 && self.pps_out.iter().any(|o| o.0 == a) && !self.ccps.iter().any(|c| c.code == v) && !self.pwms.iter().any(|p| p.code == v) && !self.pwmqs.iter().any(|p| p.output(v).is_some()) && !self.cmps.iter().any(|c| c.sig == v) && !self.clcs.iter().any(|c| c.sig == v) && self.cwg_pin(v).is_none() && self.clb_pin_level(v).is_none() && !self.uart_pins.iter().any(|p| p.1 != 0 && p.1 == v) {
             self.notes.insert("this RxyPPS output source is not modelled on PIC16 parts; the pin shows its latch".into());
         }
     }
@@ -1903,11 +1954,11 @@ impl Pic16 {
         }
     }
 
-    /// Bring every peripheral to the current cycle. While a logic cell is on, the cycles of a longer instruction (two cycles, or
+    /// Bring every peripheral to the current cycle. While a logic cell or a CWG is on, the cycles of a longer instruction (two cycles, or
     /// Doze) are taken one by one: a pulse inside it clocks a cell, and a cell's own pulse reaches its pin `[A175]`. Nothing
     /// happens before `due`, so a skipped span is not gone through.
     fn sync_timers(&mut self) {
-        if self.clc_active() {
+        if self.clc_active() || self.cwg_active() {
             let now = self.cycles;
             for c in (self.clc_scan + 1).max(self.due.min(now))..now {
                 self.cycles = c;
@@ -1935,7 +1986,7 @@ impl Pic16 {
         for i in 0..self.t2.len() {
             self.sync_t2(i);
         }
-        self.sync_clcs(); // last: the outputs of the peripherals above are its inputs
+        self.sync_logic(); // last: the outputs of the peripherals above are its inputs
         self.publish_pins();
     }
 
@@ -2025,8 +2076,13 @@ impl Pic16 {
     /// The level of data input `code` at cycle `t`; `None` for a source that is not modelled. The CLCIN pins and the EUSART's TX
     /// line are looked at in the cycle `t` itself, the outputs of the other peripherals as they are now.
     fn clc_input(&self, code: u8, t: u64) -> Option<bool> {
+        self.src_level(self.clc_family.source(code)?, t)
+    }
+
+    /// The level of an input of the CLC or the CWG.
+    fn src_level(&self, src: clc::Src16, t: u64) -> Option<bool> {
         use clc::Src16;
-        match self.clc_family.source(code)? {
+        match src {
             // an input selection that names no pin of the part reads low
             Src16::Pin(n) => Some(self.clc_pins[usize::from(n)].and_then(|r| self.pps_input_at(r, t)).unwrap_or(false)),
             Src16::Ccp(n) => self.ccps.iter().find(|c| c.n == n).map(|c| c.out),
@@ -2036,6 +2092,11 @@ impl Pic16 {
             // as on a pin, the line follows one cycle after the edge (`port_levels_at`)
             Src16::Tx(n) => self.uarts.iter().find(|u| u.num == n).map(|u| u.tx_level(&self.mem, t.saturating_sub(1)).unwrap_or(false)),
             // read only and the OR of the IOCxF bits: not the stored bit, which a write to PIR0 drops until `ioc_scan`
+            Src16::Cwg(y) => self.cwgs.first().map(|c| c.out[usize::from(y)]),
+            Src16::CwgPin(n) => {
+                let pps = self.cwgs.iter().find(|c| c.n == n)?.c.pps?;
+                Some(self.pps_input_at(pps, t).unwrap_or(false))
+            }
             Src16::Iocif => self.iocif.map(|_| self.ioc.iter().any(|&(_, f, ..)| self.mem[f] != 0)),
         }
     }
@@ -2052,7 +2113,7 @@ impl Pic16 {
         for (k, dk) in d.iter_mut().enumerate() {
             if r[6..10].iter().any(|&g| g >> (2 * k) & 3 != 0) {
                 *dk = self.clc_input(r[2 + k], t).unwrap_or_else(|| {
-                    self.notes.insert(format!("CLC{n} data input {} (a clock, timer, serial, NCO, ZCD, CWG or reserved source) is not modelled; it reads low", r[2 + k]));
+                    self.notes.insert(format!("CLC{n} data input {} (a clock, timer, serial, NCO, ZCD or reserved source) is not modelled; it reads low", r[2 + k]));
                     false
                 });
             }
@@ -2070,13 +2131,28 @@ impl Pic16 {
         changed
     }
 
+    /// Settle the cells without a state (those not in `state`); true when they do not come to rest.
+    fn clc_plain(&mut self, t: u64, state: &[bool]) -> bool {
+        for _ in 0..8 {
+            let mut moved = false;
+            for i in (0..state.len()).filter(|&i| !state[i]) {
+                let v = self.clc_next(i, t);
+                moved |= self.clc_put(i, v);
+            }
+            if !moved {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Settle the cells with their inputs at cycle `t` `[A175]`: first those without a state (AND-OR, OR-XOR, AND, off), so that
     /// what they pass through on the way is seen by no one; then the latches and flip-flops, all at once from the outputs before
     /// the step (cells on a common clock shift), except that of those in `slow` only one changes in a step, in turn; and again until
     /// none changes. `swing` gets the cells that still changed in the second half of the steps, `edges` collects the
-    /// rising and falling outputs of the settled steps. `Some(false)`: a ring of cells without a state swings on, the others are
+    /// rising and falling outputs of the settled steps. The CWG belongs to the first half: see `cwg_settle`. `Some(false)`: a ring of cells without a state swings on, the others are
     /// done; `None`: the latches and flip-flops do not come to rest.
-    fn clc_settle(&mut self, t: u64, slow: [bool; 4], swing: &mut [bool; 4], edges: &mut [(bool, bool); 4]) -> Option<bool> {
+    fn clc_settle(&mut self, t: u64, slow: [bool; 4], swing: &mut [bool; 4], edges: &mut [(bool, bool); 4], shut: &mut [bool; 2]) -> Option<bool> {
         let n = self.clcs.len();
         let state: Vec<bool> = self.clcs.iter().map(|c| {
             let con = c.bank.map_or_else(|| self.mem[c.con], |b| b[0]);
@@ -2085,16 +2161,9 @@ impl Pic16 {
         let mut seen: Vec<bool> = self.clcs.iter().map(|c| c.out).collect();
         let (mut ring, mut turn) = (false, 0);
         for step in 0..16 {
-            let mut still = false;
-            for _ in 0..8 {
-                still = false;
-                for i in (0..n).filter(|&i| !state[i]) {
-                    let v = self.clc_next(i, t);
-                    still |= self.clc_put(i, v);
-                }
-                if !still {
-                    break;
-                }
+            ring |= self.clc_plain(t, &state);
+            if self.cwg_active() {
+                ring |= self.cwg_settle(t, &state, shut);
             }
             for (i, old) in seen.iter_mut().enumerate() {
                 let out = self.clcs[i].out;
@@ -2103,7 +2172,6 @@ impl Pic16 {
                     *old = out;
                 }
             }
-            ring |= still;
             let mut changed = false;
             let next: Vec<_> = (0..n).map(|k| (turn + k) % n).filter(|&i| state[i]).map(|i| (i, self.clc_next(i, t))).collect();
             let mut taken = false;
@@ -2129,21 +2197,30 @@ impl Pic16 {
 
     /// Evaluate the cells with their inputs at cycle `t`, then OUT, CLCDATA, and CLCxIF per INTP / INTN.
     fn clc_eval(&mut self, t: u64) {
+        self.cwg_ends();
         let before: Vec<_> = self.clcs.iter().map(|c| (c.on, c.q, c.clk, c.out)).collect();
+        let cwgs = self.cwg_save();
+        let mut shut = [false; 2];
         let mut edges = [(false, false); 4];
         let mut swing = [false; 4];
-        let mut settled = self.clc_settle(t, [false; 4], &mut swing, &mut edges);
+        let mut settled = self.clc_settle(t, [false; 4], &mut swing, &mut edges, &mut shut);
         if settled.is_none() {
             // latches that feed each other can swing when they step at once: from the start again, those one at a time
             for (i, v) in before.into_iter().enumerate() {
                 self.clc_put(i, v);
             }
+            self.cwg_restore(&cwgs);
+            shut = [false; 2];
             edges = [(false, false); 4];
-            settled = self.clc_settle(t, swing, &mut [false; 4], &mut edges);
+            settled = self.clc_settle(t, swing, &mut [false; 4], &mut edges, &mut shut);
+        }
+        for i in (0..self.cwgs.len()).filter(|&i| shut[i]) {
+            let f = self.cwgs[i].c.flag;
+            self.raise_flag((f.addr, f.mask));
         }
         self.clc_ring = settled != Some(true);
         if self.clc_ring {
-            self.notes.insert("CLC: a loop of cells does not settle (a ring oscillator); its frequency is not modelled".into());
+            self.notes.insert("CLC: a loop of cells (or of cells and the CWG) does not settle (a ring oscillator); its frequency is not modelled".into());
         }
         for (i, (rose, fell)) in edges.into_iter().enumerate().take(self.clcs.len()) {
             let c = &mut self.clcs[i];
@@ -2159,13 +2236,246 @@ impl Pic16 {
         }
     }
 
-    /// Evaluate the cells at the current cycle (`sync_timers` comes here in every cycle in which something may change).
-    fn sync_clcs(&mut self) {
+    /// Evaluate the CLC and the CWG at the current cycle (`sync_timers` comes here in every cycle in which something may change).
+    fn sync_logic(&mut self) {
         self.clc_scan = self.cycles;
-        if self.clc_active() {
+        if self.clc_active() || self.cwg_active() {
             self.clc_eval(self.cycles);
             self.clc_window();
         }
+    }
+
+    fn cwg_active(&self) -> bool {
+        self.cwgs.iter().any(|c| c.on || c.c.en(&self.mem))
+    }
+
+    /// The level CWGn puts on the pins with RxyPPS `code`.
+    fn cwg_pin(&self, code: u8) -> Option<bool> {
+        self.cwgs.iter().find_map(|c| code.checked_sub(c.code).filter(|&y| y < 4).map(|y| c.out[usize::from(y)]))
+    }
+
+    /// Put outputs in force: after an input edge a turn-on waits for its dead band; without one (a register write, a shutdown) a
+    /// turn-on that is waiting already goes on waiting.
+    fn cwg_apply(&mut self, i: usize, ch: [cwg::Change; 4], edge: bool) {
+        let now = self.cycles;
+        let k = &mut self.cwgs[i];
+        for (y, c) in ch.into_iter().enumerate() {
+            let Some(l) = c.level else {
+                k.c.hiz |= 1 << y;
+                k.pend[y] = None;
+                continue;
+            };
+            k.c.hiz &= !(1 << y);
+            let end = match k.pend[y] {
+                Some((end, _)) if !edge && k.c.waits(&self.mem, y, l) => Some(end),
+                _ => (c.delay != 0).then(|| now + c.delay.div_ceil(4)), // the delay is in Fosc clocks
+            };
+            k.pend[y] = end.map(|t| (t, l));
+            k.out[y] = l ^ end.is_some(); // inactive for the dead band, whatever a shutdown left there
+        }
+    }
+
+    /// The CWGs with the registers they write themselves.
+    fn cwg_save(&self) -> Vec<(Cwg16, [u8; 3])> {
+        self.cwgs.iter().map(|k| (k.clone(), [k.c.con0, k.c.con1, k.c.as0].map(|a| self.mem[a]))).collect()
+    }
+
+    fn cwg_restore(&mut self, saved: &[(Cwg16, [u8; 3])]) {
+        for (i, (k, r)) in saved.iter().enumerate() {
+            for (a, v) in [k.c.con0, k.c.con1, k.c.as0].into_iter().zip(r) {
+                self.mem[a] = *v;
+            }
+            self.cwgs[i] = k.clone();
+        }
+    }
+
+    /// The dead bands that are over.
+    fn cwg_ends(&mut self) {
+        let now = self.cycles;
+        for k in &mut self.cwgs {
+            for (p, out) in k.pend.iter_mut().zip(&mut k.out) {
+                if let Some((_, l)) = p.take_if(|p| p.0 <= now) {
+                    *out = l;
+                }
+            }
+        }
+    }
+
+    /// The data input of CWG `i`.
+    fn cwg_level(&self, i: usize, t: u64) -> Option<bool> {
+        let k = &self.cwgs[i];
+        cwg::input16(self.clc_family, k.n, self.mem[k.c.ism]).and_then(|s| self.src_level(s, t))
+    }
+
+    /// CWGxCON1 with IN as it is now.
+    fn cwg_con1(&self, i: usize) -> u8 {
+        self.mem[self.cwgs[i].c.con1] & !0x20 | u8::from(self.cwg_level(i, self.cycles).unwrap_or(false)) << 5
+    }
+
+    /// The data inputs; one that is off or whose source is not modelled is low.
+    fn cwg_levels(&mut self, t: u64) -> [bool; 2] {
+        let mut v = [false; 2];
+        for (i, v) in v.iter_mut().enumerate().take(self.cwgs.len()) {
+            if !self.cwgs[i].c.en(&self.mem) {
+                continue;
+            }
+            let level = self.cwg_level(i, t);
+            let k = &self.cwgs[i];
+            if level.is_none() {
+                self.notes.insert(format!("CWG{} data input {} (NCO or a reserved source) is not modelled; the CWG sees it low", k.n, self.mem[k.c.ism]));
+            }
+            if self.mem[k.c.clk] & 1 != 0 {
+                self.notes.insert(format!("CWG{} clock HFINTOSC is counted as Fosc", k.n));
+            }
+            *v = level.unwrap_or(false);
+        }
+        v
+    }
+
+    /// Settle the CWGs and the cells without a state together `[A179]`: from the state before, the CWGs take their inputs until these
+    /// agree with the outputs, so what passes on the way counts nowhere. Only then the shutdown sources are looked at; if they
+    /// change SHUTDOWN, it is done again from the state before with that first. `shut` collects the shutdowns. True: no rest.
+    fn cwg_settle(&mut self, t: u64, state: &[bool], shut: &mut [bool; 2]) -> bool {
+        let n = self.cwgs.len();
+        let mut levels = self.cwg_levels(t);
+        let quiet = (0..n).all(|i| {
+            let k = &self.cwgs[i];
+            let en = k.c.en(&self.mem);
+            k.on == en && (!en || levels[i] == k.c.inp && self.mem[k.c.as1] == 0 && self.mem[k.c.as0] & 0x80 == 0)
+        });
+        if quiet {
+            return false;
+        }
+        let start = self.cwg_save();
+        let (mut act, mut ring) = ([None; 2], false);
+        for again in [false, true] {
+            let mut rest = false;
+            for _ in 0..8 {
+                self.cwg_restore(&start);
+                for i in 0..n {
+                    self.cwg_advance(i, levels[i], act[i]);
+                }
+                ring |= self.clc_plain(t, state);
+                let now = self.cwg_levels(t);
+                rest = now == levels;
+                if rest {
+                    break;
+                }
+                levels = now;
+            }
+            ring |= !rest;
+            if again {
+                break;
+            }
+            for (i, a) in act.iter_mut().enumerate().take(n) {
+                *a = self.cwg_sources(i);
+                shut[i] |= *a == Some(true);
+            }
+            if act == [None; 2] {
+                break;
+            }
+        }
+        ring
+    }
+
+    /// CWG `i` takes EN and CWGxMD, SHUTDOWN set or cleared by a source, and the level of its data input.
+    fn cwg_advance(&mut self, i: usize, level: bool, act: Option<bool>) {
+        let on = self.cwgs[i].c.en(&self.mem);
+        let was = std::mem::replace(&mut self.cwgs[i].on, on);
+        if !on {
+            if was {
+                self.cwgs[i].c.disable();
+                self.cwgs[i].pend = [None; 4];
+                let ch = self.cwgs[i].c.now(&self.mem);
+                self.cwg_apply(i, ch, false);
+            }
+            return;
+        }
+        let k = &mut self.cwgs[i];
+        if !was {
+            k.c.enable(&mut self.mem, level);
+        }
+        match act {
+            Some(true) => {
+                self.mem[k.c.as0] |= 0x80;
+                k.c.reset_seq();
+            }
+            Some(false) => {
+                self.mem[k.c.as0] &= !0x80;
+                k.c.wait_rise_set();
+            }
+            None => {}
+        }
+        if act.is_some() || !was {
+            let ch = self.cwgs[i].c.now(&self.mem);
+            self.cwg_apply(i, ch, false);
+        }
+        if level != self.cwgs[i].c.inp {
+            let ch = self.cwgs[i].c.edge(&mut self.mem, level);
+            self.cwg_apply(i, ch, true);
+        }
+    }
+
+    /// Some enabled auto-shutdown source of CWG `i` is active (low, DS40002343F 26.10.3 p.313).
+    fn cwg_fault(&mut self, i: usize) -> bool {
+        let (n, as1) = (self.cwgs[i].n, self.mem[self.cwgs[i].c.as1]);
+        let mut active = false;
+        for y in (0..8).filter(|y| as1 >> y & 1 != 0) {
+            match cwg::shutdown16(self.clc_family, n, y).and_then(|s| self.src_level(s, self.cycles)) {
+                Some(level) => active |= !level,
+                None => {
+                    self.notes.insert(format!("CWG{n} auto-shutdown source AS{y}E is not modelled; it never shuts the CWG down"));
+                }
+            }
+        }
+        active
+    }
+
+    /// What the shutdown sources do to SHUTDOWN of CWG `i`: set it when one is active, clear it with REN = 1 when none is.
+    fn cwg_sources(&mut self, i: usize) -> Option<bool> {
+        if !self.cwgs[i].c.en(&self.mem) {
+            return None;
+        }
+        let active = self.cwg_fault(i);
+        let as0 = self.mem[self.cwgs[i].c.as0];
+        (if active { as0 & 0x80 == 0 } else { as0 & 0xC0 == 0xC0 }).then_some(active)
+    }
+
+    /// A write to a CWG register.
+    fn cwg_write(&mut self, i: usize, sub: u8, a: usize, v: u8) {
+        self.sync_timers(); // up to now with the old settings
+        let old = self.mem[a];
+        self.mem[a] = v;
+        let k = &mut self.cwgs[i];
+        match sub {
+            cwg::CON0 if v & old & 0x80 != 0 => {
+                if v & 0x40 != 0 && old & 0x40 == 0 {
+                    k.c.ld_set();
+                }
+                k.c.mode_written(&self.mem, old, v);
+            }
+            cwg::CON1 => self.mem[a] = v & 0x0F | old & 0x20, // IN is read only
+            cwg::AS0 if v & 0x80 == 0 && old & 0x80 != 0 => {
+                if self.cwg_fault(i) {
+                    self.mem[a] |= 0x80; // it cannot be cleared while the source is active
+                } else {
+                    self.cwgs[i].c.wait_rise_set();
+                }
+            }
+            cwg::AS0 if v & 0x80 != 0 && old & 0x80 == 0 => {
+                k.c.reset_seq();
+                let f = k.c.flag;
+                self.raise_flag((f.addr, f.mask));
+            }
+            cwg::DBR | cwg::DBF if self.mem[k.c.con0] & 0x80 == 0 => k.c.load_buffers(&self.mem),
+            _ => {}
+        }
+        if self.cwgs[i].on && self.cwgs[i].c.en(&self.mem) {
+            let ch = self.cwgs[i].c.now(&self.mem);
+            self.cwg_apply(i, ch, false);
+        }
+        self.sync_logic();
+        self.publish_pins();
     }
 
     /// The registers at the CLCn addresses are those of the cell CLCSELECT names; one it does not have reads 0.
@@ -2196,9 +2506,7 @@ impl Pic16 {
                 } else if let Some(b) = self.clcs.get_mut(usize::from(self.mem[self.clc_select.unwrap()])).and_then(|c| c.bank.as_mut()) {
                     b[usize::from(sub)] = v;
                 }
-                if self.clc_active() {
-                    self.clc_eval(self.cycles);
-                }
+                self.sync_logic();
             }
         }
         self.clc_window();
@@ -3089,6 +3397,8 @@ impl Pic16 {
             }
         } else if let Some((p, true)) = self.port_reg[i] {
             self.port_levels(usize::from(p))
+        } else if let Some((c, cwg::CON1)) = self.cwg_reg[i] {
+            self.cwg_con1(usize::from(c))
         } else {
             self.mem[i]
         }
@@ -3238,6 +3548,12 @@ impl Pic16 {
         }
         if let Some(a) = self.clc_data {
             self.mem[a] = 0;
+        }
+        for k in &mut self.cwgs {
+            k.c.disable();
+            k.c.inp = false;
+            k.c.load_buffers(&self.mem);
+            (k.on, k.out, k.pend) = (false, [false; 4], [None; 4]);
         }
         (self.clc_scan, self.clc_ring) = (self.cycles, false);
         self.clc_window();
@@ -3470,7 +3786,7 @@ impl Pic16 {
             // any peripheral may still raise a flag: dead only with no interrupt enabled
             return self.irq.iter().all(|&(_, e)| self.mem[e] == 0) && !self.uarts.iter().any(Uart::busy) && !self.mssps.iter().any(Mssp::busy) && !self.adc.as_ref().is_some_and(Adc::busy);
         }
-        self.drive.next_after(self.cycles).is_none() && !self.analog.iter().any(|e| e.0 > self.cycles) && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
+        self.drive.next_after(self.cycles).is_none() && self.cwg_sleep_deadline() == u64::MAX && !self.analog.iter().any(|e| e.0 > self.cycles) && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
     }
 
     /// Fosc and Fosc/4 are stopped: asleep, and not in Idle.
@@ -3558,6 +3874,7 @@ impl Pic16 {
             || self.pwmqs.iter().any(|p| p.enabled_regs(&self.mem))
             || self.adc.as_ref().is_some_and(Adc::busy)
             || self.clc_ring
+            || self.cwg_active()
         {
             return soon;
         }
@@ -3676,6 +3993,11 @@ impl Pic16 {
         }
     }
 
+    /// The end of a dead band that the HFINTOSC times in Sleep.
+    fn cwg_sleep_deadline(&self) -> u64 {
+        self.cwgs.iter().filter(|k| self.mem[k.c.clk] & 1 != 0).flat_map(|k| k.pend.iter().flatten()).map(|p| p.0).min().unwrap_or(u64::MAX)
+    }
+
     /// `adv` cycles of a Sleep or Idle, cut at the end of the run under way (`sleep_horizon`); at least one.
     fn to_horizon(&self, adv: u64) -> u64 {
         adv.min(self.sleep_horizon.saturating_sub(self.cycles)).max(1)
@@ -3733,16 +4055,20 @@ impl Pic16 {
                     let nvm = self.nvm.as_ref().and_then(Nvm16::deadline).unwrap_or(u64::MAX);
                     let pins = self.pin_history.iter().filter_map(|h| h.back().map(|e| e.0)).filter(|&t| t > self.cycles).min().unwrap_or(u64::MAX);
                     let analog = self.analog.get(self.analog.partition_point(|e| e.0 <= self.cycles)).map_or(u64::MAX, |e| e.0);
-                    let d = wdt.min(next).min(nvm).min(pins).min(analog);
+                    let d = wdt.min(next).min(nvm).min(pins).min(analog).min(self.cwg_sleep_deadline());
                     if d != u64::MAX {
                         adv = d.saturating_sub(self.cycles).max(1);
                     }
                 }
-                self.cycles += self.to_horizon(adv);
+                let adv = self.to_horizon(adv);
+                self.cycles += adv;
                 self.park_timers(); // Fosc/4 does not run in Sleep
+                for k in self.cwgs.iter_mut().filter(|k| self.mem[k.c.clk] & 1 == 0) {
+                    k.pend.iter_mut().flatten().for_each(|p| p.0 += adv); // nor does Fosc: the dead band stands still (26.3 p.309)
+                }
                 self.sync_cmps(); // the comparators run in Sleep (DS40002519D 34.9)
-                self.sync_clcs(); // and so do the logic cells (DS40002343F 30.5 p.374)
-                if self.clc_active() {
+                self.sync_logic(); // and so do the logic cells and the CWG (DS40002343F 30.5 p.374, 26.12 p.314)
+                if self.clc_active() || self.cwg_active() {
                     self.publish_pins();
                 }
                 self.sync_nvm(); // the EEPROM write has its own timer `[A117]`
