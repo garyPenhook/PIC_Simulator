@@ -257,13 +257,15 @@ impl Machine {
             return Stop::Unmodelled;
         }
         self.cpu.lazy = true;
-        let stop = self.run_lazy(until, max_cycles);
+        let limit = self.cpu.cycles.saturating_add(max_cycles);
+        self.cpu.sleep_horizon = limit;
+        let stop = self.run_lazy(until, limit);
+        self.cpu.sleep_horizon = u64::MAX;
         self.cpu.settle();
         stop
     }
 
-    fn run_lazy(&mut self, until: Option<u32>, max_cycles: u64) -> Stop {
-        let limit = self.cpu.cycles.saturating_add(max_cycles);
+    fn run_lazy(&mut self, until: Option<u32>, limit: u64) -> Stop {
         let mut first = true;
         let mut waiting = false; // halted over the whole last step
         let mut depth = self.stack_depth();

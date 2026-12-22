@@ -59,6 +59,9 @@ pub struct Pic18 {
     /// run (`Machine::run`), which calls `settle` before it returns; with it set, `p` and the peripheral registers of `m`
     /// can lag behind `cycles` between instructions.
     pub lazy: bool,
+    /// The cycle a sleeping step may jump to at most: the end of the run under way (`Machine::run`), so a long Sleep does
+    /// not carry the part past it. `u64::MAX` outside a run.
+    pub sleep_horizon: u64,
     /// Interrupts being served, innermost last (`true` = high priority).
     pub in_service: Vec<bool>,
     /// `[A108]` A request that arrived while the program ran waits one instruction (the one already fetched); this is the
@@ -282,6 +285,7 @@ impl Pic18 {
             stim: None,
             reset_p: None,
             lazy: crate::periph::check_lazy(),
+            sleep_horizon: u64::MAX,
             mclr: dev
                 .sfr
                 .iter()
@@ -1246,6 +1250,7 @@ impl Pic18 {
         if let Some(t) = self.p.next_drive(start) {
             next = next.min(t); // a pin edge may wake the part
         }
+        next = next.min(self.sleep_horizon).max(start + 1);
         self.cycles = next;
         if let Some(k) = self.mclr_fell() {
             self.reset_cond(k);

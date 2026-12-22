@@ -240,3 +240,26 @@ fn interrupt_wakes_from_sleep() {
         assert_eq!(m.cpu.state, picsim::pic18::State::Running, "SLEEP executes as a NOP");
     }
 }
+
+/// A run's cycle limit holds in Sleep too (W12), and cutting the Sleep into short runs does not move the wake-up.
+#[test]
+fn a_run_does_not_sleep_past_its_end() {
+    for part in PARTS {
+        let prog = [SLEEP[0], SLEEP[1], 0x00, 0x00, BRA_SELF[0], BRA_SELF[1]];
+        let mut one = machine(part, &prog, ON);
+        w(&mut one, "WDTCON0", 0x00);
+        one.cpu.step();
+        while one.cpu.asleep() {
+            one.cpu.step(); // outside a run a step still jumps to the time-out
+        }
+        let mut m = machine(part, &prog, ON);
+        w(&mut m, "WDTCON0", 0x00);
+        assert_eq!(m.run(None, 1000), picsim::Stop::Cycles);
+        assert_eq!(m.cpu.cycles, 1000, "{part}");
+        assert!(m.cpu.asleep());
+        while m.cpu.asleep() && m.cpu.cycles < 100_000 {
+            m.run(None, 1);
+        }
+        assert_eq!((m.cpu.cycles, m.cpu.pc), (one.cpu.cycles, one.cpu.pc), "{part}: the same wake-up");
+    }
+}

@@ -108,6 +108,8 @@ struct App {
     m16: Option<Machine16>,
     /// The loaded program when the part is a dsPIC33 (`m`, `m16` and `mds` are never two of them set).
     mds: Option<MachineDs>,
+    /// The device box's name and the path of the program in `m`, `m16` or `mds`; the box and the path field may have moved on.
+    loaded: Option<(String, String)>,
     msg: String,
     running: bool,
     speed: f32, // log10 of cycles per frame (used at "Max" run speed)
@@ -168,7 +170,7 @@ fn list_devices(dir: &PathBuf) -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".toml") && !n.ends_with(".expect.toml"))
         .map(|n| n.trim_end_matches(".toml").to_string())
-        .filter(|n| n.starts_with("18F") || n.starts_with("16F") || n.starts_with("DSPIC"))
+        .filter(|n| ["18F", "18LF", "16F", "16LF", "DSPIC"].iter().any(|p| n.starts_with(p)))
         .collect();
     v.sort();
     v
@@ -186,6 +188,7 @@ impl App {
             m: None,
             m16: None,
             mds: None,
+            loaded: None,
             msg: String::new(),
             running: false,
             speed: 6.0,
@@ -242,10 +245,7 @@ impl App {
     fn load(&mut self) {
         self.running = false;
         self.job = None; // a step over from the previous program must not run on the new one
-        self.sw.clear();
-        self.sw_time.clear();
-        self.terminal.clear();
-        self.last_stop = None;
+        self.last_stop = None; // the status line shows it after `msg`, which is about this load from here on
         // The part the ELF was built for wins over the device box (the wrong part has the wrong SFRs and pins).
         let mut dev_note = String::new();
         if let Some(e) = picsim::debuginfo::elf_for(std::path::Path::new(self.hex_path.trim()))
@@ -267,17 +267,42 @@ impl App {
             dev_note = format!(" - device set to {x} from the build log (was {})", self.device);
             self.device = x.clone();
         }
+        let family = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).map(|d| d.device.family).unwrap_or_default();
+        let res = match family.as_str() {
+            "dspic33" => self.load_ds(&dev_note),
+            "pic16e" => self.load16(&dev_note),
+            _ => self.load18(&dev_note),
+        };
+        match res {
+            Ok(()) => self.loaded = Some((self.device.clone(), self.hex_path.clone())),
+            // The program loaded before stays, paused (G4). The device box, like the path fields, keeps what was asked
+            // for, so that Load can be tried again; the toolbar shows the loaded part beside it while they differ.
+            Err(e) => match &self.loaded {
+                Some((device, hex)) => self.msg = format!("{e}{dev_note} - not loaded; {hex} ({device}) is still loaded"),
+                None => self.msg = format!("{e}{dev_note}"),
+            },
+        }
+    }
+
+    /// Drops the loaded program and what the window keeps about it. Called once the next one has loaded without an error.
+    fn drop_program(&mut self) {
+        self.m = None;
         self.m16 = None;
         self.mds = None;
-        if devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).is_ok_and(|d| d.device.family == "dspic33") {
-            self.load_ds(dev_note);
-            return;
-        }
-        let is16 = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).is_ok_and(|d| d.device.family == "pic16e");
-        if is16 {
-            self.load16(dev_note);
-            return;
-        }
+        self.sw.clear();
+        self.sw_time.clear();
+        self.terminal.clear();
+        self.labels.clear();
+        self.sources.clear();
+        self.last_src = None;
+        self.snap = None;
+        self.view_snap = None;
+        self.pin_snap.clear();
+        self.lines = LineMap::default();
+    }
+
+    /// Loads a program for a PIC18 part. As `load16` and `load_ds`, an error leaves the window as it was.
+    fn load18(&mut self, dev_note: &str) -> Result<(), String> {
         let mut stim_fosc = None;
         let res = (|| -> Result<(Machine, String), String> {
             let dev = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).map_err(|e| e.to_string())?;
@@ -322,7 +347,7 @@ impl App {
         })();
         match res {
             Ok((m, note)) => {
-                self.labels.clear();
+                self.drop_program();
                 for (n, a) in &m.syms {
                     if m.cpu.prog.get(*a as usize).is_some_and(|b| *b != 0xFF) && !n.starts_with("T_") && !m.debug.vars.iter().any(|v| v.scope.is_none() && v.name == *n) {
                         self.labels.entry(*a).or_insert_with(|| n.clone());
@@ -338,11 +363,6 @@ impl App {
                 } else {
                     self.board_cfg = m.cpu.p.board.fresh(); // the stimulus file wired them
                 }
-                self.sources.clear();
-                self.last_src = None;
-                self.snap = None;
-                self.view_snap = None;
-                self.pin_snap.clear();
                 // BASIC lines only: an ELF built without -g has just the assembly's lines.
                 self.lines = if m.debug.lines.source_files().is_empty() { LineMap::default() } else { m.debug.lines.clone() };
                 if !m.debug.vars.is_empty() {
@@ -353,17 +373,15 @@ impl App {
                 }
                 self.msg = format!("loaded {} ({} symbols, {} variables){note}", self.hex_path, m.syms.len(), m.debug.vars.len());
                 self.m = Some(m);
+                Ok(())
             }
-            Err(e) => {
-                self.msg = e;
-                self.m = None;
-            }
+            Err(e) => Err(e),
         }
     }
 
     /// Loads a program for a PIC16 part: the hex, the assembly listing's labels, the stimulus file and the ELF beside the hex
     /// (routines, variables and source lines; its addresses are words, like the PC).
-    fn load16(&mut self, dev_note: String) {
+    fn load16(&mut self, dev_note: &str) -> Result<(), String> {
         let mut stim_fosc = None;
         let res = (|| -> Result<(Machine16, BTreeMap<u32, String>, String), String> {
             let dev = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).map_err(|e| e.to_string())?;
@@ -409,15 +427,9 @@ impl App {
             };
             Ok((m, labels, note))
         })();
-        self.m = None;
-        self.sources.clear();
-        self.last_src = None;
-        self.snap = None;
-        self.view_snap = None;
-        self.pin_snap.clear();
-        self.lines = LineMap::default();
         match res {
             Ok((mut m, labels, note)) => {
+                self.drop_program();
                 let mut labels = labels;
                 for f in &m.debug.funcs {
                     labels.entry(f.low).or_insert_with(|| f.name.clone());
@@ -434,16 +446,14 @@ impl App {
                 self.labels = labels;
                 self.fosc_mhz = stim_fosc.map_or(self.fosc_mhz.min(m.dev.fosc_max_mhz() as f32), |f| f as f32);
                 self.m16 = Some(m);
+                Ok(())
             }
-            Err(e) => {
-                self.msg = format!("{e}{dev_note}");
-                self.labels.clear();
-            }
+            Err(e) => Err(e),
         }
     }
 
     /// Loads a program for a dsPIC33 part: the hex, the symbols of the listing and map, the stimulus file and the ELF beside the hex.
-    fn load_ds(&mut self, dev_note: String) {
+    fn load_ds(&mut self, dev_note: &str) -> Result<(), String> {
         let mut stim_fosc = None;
         let res = (|| -> Result<(MachineDs, String), String> {
             let dev = devdesc::Device::load(&self.devices_dir.join(format!("{}.toml", self.device))).map_err(|e| e.to_string())?;
@@ -475,15 +485,9 @@ impl App {
             };
             Ok((m, note))
         })();
-        self.m = None;
-        self.sources.clear();
-        self.last_src = None;
-        self.snap = None;
-        self.view_snap = None;
-        self.pin_snap.clear();
-        self.lines = LineMap::default();
         match res {
             Ok((m, note)) => {
+                self.drop_program();
                 let mut labels = BTreeMap::new();
                 for (n, a) in &m.syms {
                     if m.debug.func_at(*a).is_some() || n.starts_with("__") || n.chars().next().is_some_and(char::is_lowercase) {
@@ -499,11 +503,9 @@ impl App {
                 // this one's oscillator and PLL set-up
                 self.fosc_mhz = stim_fosc.map_or(0.0, |f| f as f32);
                 self.mds = Some(m);
+                Ok(())
             }
-            Err(e) => {
-                self.msg = format!("{e}{dev_note}");
-                self.labels.clear();
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -722,7 +724,10 @@ impl eframe::App for App {
                         picked |= ui.selectable_value(&mut self.device, d.clone(), d).changed();
                     }
                 });
-                // G3: the box names the part that runs. Another part chosen with a program loaded loads it again on that
+                if let Some((d, hex)) = self.loaded.as_ref().filter(|l| l.0 != self.device) {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("loaded: {d}")).on_hover_text(format!("The last Load failed: {hex} is still loaded, on the {d}"));
+                }
+                // G3: the box names the part that runs, except after a failed load (above). Another part chosen with a program loaded loads it again on that
                 // part (load stops a run and drops a step job first); with nothing loaded the choice waits for Load.
                 if picked && (self.m.is_some() || self.m16.is_some() || self.mds.is_some()) {
                     self.load();
@@ -1145,7 +1150,7 @@ impl eframe::App for App {
                 ui.colored_label(egui::Color32::from_rgb(255, 150, 80), "No source line information in this build. Build with basil -g or xc8-cc -g (VS Code: Build Debug, Ctrl+F7; F7 has no line information) and load dist/<name>.hex or .elf: then Source, Variables, Line stepping and the call stack work.");
             }
             if self.src_view && !self.lines.is_empty() {
-                let home = std::path::Path::new(self.hex_path.trim()).file_stem().map(|s| s.to_string_lossy().trim_end_matches("_debug").to_ascii_lowercase());
+                let home = std::path::Path::new(self.loaded.as_ref().map_or("", |l| l.1.trim())).file_stem().map(|s| s.to_string_lossy().trim_end_matches("_debug").to_ascii_lowercase());
                 let callers = m.call_sites();
                 source_pane(ui, &self.lines, &self.elf_dir, &mut self.sources, &mut self.last_src, &mut m.breakpoints, &callers, pc, self.follow, if self.stay_home { home } else { None });
                 return;
@@ -1723,7 +1728,7 @@ impl App {
                 ui.colored_label(egui::Color32::from_rgb(255, 150, 80), "No source line information for this program. Source, Line stepping and the call stack with lines need an ELF with source lines beside the .hex (build with basil -g or xc8-cc -g).");
             }
             if self.src_view && !self.lines.is_empty() {
-                let home = std::path::Path::new(self.hex_path.trim()).file_stem().map(|s| s.to_string_lossy().trim_end_matches("_debug").to_ascii_lowercase());
+                let home = std::path::Path::new(self.loaded.as_ref().map_or("", |l| l.1.trim())).file_stem().map(|s| s.to_string_lossy().trim_end_matches("_debug").to_ascii_lowercase());
                 let callers = m.call_sites();
                 source_pane(ui, &self.lines, &self.elf_dir, &mut self.sources, &mut self.last_src, &mut m.breakpoints, &callers, pc, self.follow, if self.stay_home { home } else { None });
                 return;
@@ -2067,7 +2072,7 @@ mod caller_frame_tests {
 
 #[cfg(test)]
 mod watch_tests {
-    use super::watch_addr;
+    use super::{App, PathBuf, Stop, list_devices, watch_addr};
     use picsim::debuginfo::{DebugInfo, Form, Func, Kind, Ty, Var};
     use std::collections::BTreeMap;
 
@@ -2107,5 +2112,63 @@ mod watch_tests {
         assert_eq!(watch_addr(&d, &syms, &dev, "T_R1", 0x150), Some((0x40, false, None)));
         assert_eq!(watch_addr(&d, &syms, &dev, "TMR0L", 0x150), dev.find_sfr("TMR0L").map(|s| (s.addr, false, None)));
         assert_eq!(watch_addr(&d, &syms, &dev, "nothing", 0x150), None);
+    }
+
+    fn repo(p: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p).display().to_string()
+    }
+
+    #[test]
+    fn the_device_box_lists_the_lf_parts() {
+        let v = list_devices(&PathBuf::from(repo("devices")));
+        for d in ["18F27Q10", "18LF46K22", "16F18346", "16LF18346", "16LF15313", "DSPIC33CK64MC105"] {
+            assert!(v.iter().any(|x| x == d), "{d} is not listed");
+        }
+        assert!(!v.iter().any(|x| x.ends_with(".expect")));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_loaded_program() {
+        let cases = [
+            ("tests/sim/blink_q10.hex", "18F27Q10"),
+            ("crates/picsim/tests/data/p16lines.hex", "16F17146"),
+            ("tests/dspic/isr_timer1.hex", "DSPIC33CK64MC105"),
+        ];
+        // the failing load is for a part of each family, whatever is loaded
+        for (hex, dev) in cases {
+            for (other_hex, other) in cases {
+                let mut a = App::new(Some(repo(hex)), Some(dev.into()));
+                assert!(a.loaded.is_some(), "{}", a.msg);
+                let loaded = a.loaded.clone();
+                a.advance(1000);
+                a.running = true;
+                a.last_stop = Some(Stop::Breakpoint(0));
+                let (cycles, labels) = (a.cycles(), a.labels.clone());
+                assert!(cycles >= 1000);
+                a.device = other.into();
+                a.hex_path = repo(other_hex);
+                a.stim_path = "/no/such/stimulus.toml".into();
+                a.load();
+                assert!(a.msg.contains("/no/such/stimulus.toml") && a.msg.contains("still loaded"), "{}", a.msg);
+                assert_eq!((a.cycles(), &a.labels, &a.loaded), (cycles, &labels, &loaded), "the program and its state stay");
+                assert_eq!(a.device, other, "the box keeps the part asked for, for another try");
+                assert!(a.last_stop.is_none(), "the status line gives the load's error alone");
+                assert_eq!([a.m.is_some(), a.m16.is_some(), a.mds.is_some()].iter().filter(|x| **x).count(), 1);
+                assert!(!a.running && a.job.is_none(), "paused");
+                // the mistake corrected, Load puts the new program on the part asked for
+                a.stim_path.clear();
+                a.load();
+                assert!(a.msg.starts_with("loaded "), "{}", a.msg);
+                assert_eq!(a.loaded.as_ref().map(|l| l.0.as_str()), Some(other));
+                assert_eq!(a.cycles(), 0, "a good load starts afresh");
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_load_that_fails_leaves_nothing_loaded() {
+        let a = App::new(Some("/no/such/prog.hex".into()), Some("18F27Q10".into()));
+        assert!(a.loaded.is_none() && a.m.is_none());
+        assert!(a.msg.contains("/no/such/prog.hex"), "{}", a.msg);
     }
 }

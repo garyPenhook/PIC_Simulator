@@ -2735,13 +2735,14 @@ impl Periph {
                     }
                     let one_shot = mode >> 3 == 1;
                     if cs == 2 {
-                        // The PWM edges below are placed from period ends on Fosc/4 cycles; on Fosc the period ends
-                        // are not collected, so a CCP in PWM mode or a PWM module on this timer drives nothing.
+                        // The part needs FOSC/4 here for correct PWM (DS40002043F 22.4.1 p.350, 23.3 p.361; DS40002214G
+                        // 28.4.1 p.430) and the data sheets do not say what the pin does otherwise: the period ends are
+                        // not collected, so a CCP in PWM mode or a PWM module on this timer drives nothing.
                         let tn = t.n;
                         let ccp = self.ccps.iter().find(|c| c.en(m) && c.mode(m) >= 12 && ccp::timer_of(self.ccptmrs, m, c.n, true) == tn).map(|c| ("CCP", c.n));
                         let pwm = || self.pwms.iter().find(|w| w.en(m) && ccp::timer_of(self.ccptmrs, m, w.n, true) == tn).map(|w| ("PWM", w.n));
                         if let Some((kind, n)) = ccp.or_else(pwm) {
-                            self.notes.insert(format!("{kind}{n} PWM on Timer{tn} clocked by FOSC (T{tn}CLK CS=2) is not modelled: it gives no output edges (Timer{tn} counts and sets its flag)"));
+                            self.notes.insert(format!("{kind}{n} PWM on Timer{tn} clocked by FOSC (T{tn}CLK CS=2): the data sheet requires FOSC/4 (CS=1) for correct PWM operation, so no output edges are given (Timer{tn} counts and sets its flag)"));
                         }
                     }
                     let ticks = if cs == 2 { dt * 4 } else { dt };

@@ -230,6 +230,9 @@ pub struct Pic16 {
     /// (`Machine16::run`), which calls `settle` before it returns; with it set, the models and their registers can lag
     /// behind `cycles` between instructions.
     pub lazy: bool,
+    /// The cycle a sleeping step may jump to at most: the end of the run under way (`Machine16::run`), so a long Sleep does
+    /// not carry the part past it. `u64::MAX` outside a run.
+    pub sleep_horizon: u64,
     /// `tick` skips the end-of-instruction sync before this cycle (`next_due`); 0 = unknown, sync on the next one.
     due: u64,
     /// The cycle of the last end-of-instruction sync that was skipped; `catch_up` brings the models there.
@@ -462,6 +465,7 @@ impl Pic16 {
             stk_fault: None,
             reset_req: None,
             lazy: crate::periph::check_lazy(),
+            sleep_horizon: u64::MAX,
             due: 0,
             owed: None,
             extra: 0,
@@ -3364,6 +3368,11 @@ impl Pic16 {
         }
     }
 
+    /// `adv` cycles of a Sleep or Idle, cut at the end of the run under way (`sleep_horizon`); at least one.
+    fn to_horizon(&self, adv: u64) -> u64 {
+        adv.min(self.sleep_horizon.saturating_sub(self.cycles)).max(1)
+    }
+
     fn step_core(&mut self) -> u32 {
         let start = self.cycles;
         if self.sleeping {
@@ -3399,7 +3408,7 @@ impl Pic16 {
                 // The peripherals run, a cycle at a time. The watchdog is not ticked: a time-out wakes instead of resetting.
                 // With `lazy` it jumps to the next cycle a model may change something (`next_due`).
                 let adv = if self.lazy && self.enabled_irq_any() { self.next_due(true).saturating_sub(self.cycles).clamp(1, 1 << 16) } else { 1 };
-                self.cycles += adv;
+                self.cycles += self.to_horizon(adv);
                 self.sync_timers();
                 return 1;
             } else {
@@ -3420,7 +3429,7 @@ impl Pic16 {
                         adv = d.saturating_sub(self.cycles).max(1);
                     }
                 }
-                self.cycles += adv;
+                self.cycles += self.to_horizon(adv);
                 self.park_timers(); // Fosc/4 does not run in Sleep
                 self.sync_cmps(); // the comparators run in Sleep (DS40002519D 34.9)
                 self.sync_nvm(); // the EEPROM write has its own timer `[A117]`

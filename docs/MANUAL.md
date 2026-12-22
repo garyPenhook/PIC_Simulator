@@ -186,7 +186,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |
 | dsPIC33CK | 33CK64MC105 | dsPIC33 (16-bit, DSP engine) | The core with its DSP engine, interrupt controller, oscillator/PLL, UART1-3, ADC, Timer1, NVM and watchdog; one instruction cycle is two Fosc clocks. Open problems are listed in `docs/APP-PROBLEMS.md` |
 
-The window's device box lists only the parts whose file name starts `18F`, `16F` or `DSPIC`, so the `16LF…` and `18LF…` parts can be used with `basil-sim --device 16LF18346` but are not offered by `pic-sim`'s box. The dsPIC33CK64MC105 is listed as `DSPIC33CK64MC105` (section 10).
+The window's device box lists every part above, the `16LF…` and `18LF…` ones included. The dsPIC33CK64MC105 is listed as `DSPIC33CK64MC105` (section 10).
 
 Device files are generated from Microchip's device packs by `tools/devgen` and cross-checked against the data sheets; they are never edited by hand (`docs/DEVICE-FORMAT.md`). Each carries the memory map, the special function registers with reset values and read/write masks, the configuration words, the interrupt vectors and the pin list.
 
@@ -218,12 +218,12 @@ The window title shows `pic-sim <version>`. The window is divided into the **too
 
 ## Loading a program
 
-1. Pick the part in the device box, or leave it: when the ELF names the part it was built for, that part is selected automatically and the status line says `device set to … from the ELF`. The wrong part would have the wrong registers and pins, so the ELF wins over the box. Choosing another part while a program is loaded loads it again on that part straight away (a run stops), so the box always names the part that is running. (This works only for parts the box lists, so not for the `16LF…` parts: choose those by hand.)
+1. Pick the part in the device box, or leave it: when the ELF names the part it was built for, that part is selected automatically and the status line says `device set to … from the ELF`. The wrong part would have the wrong registers and pins, so the ELF wins over the box. Choosing another part while a program is loaded loads it again on that part straight away (a run stops), so the box names the part that is running (except after a load that failed, see below).
 2. Enter a path in the first text field, or press **Browse hex/elf/cof…**, or drag a file onto the window. A `.hex`, `.elf` or `.cof` dropped on the window loads at once (ignored while the program is running). A `.toml` dropped on the window becomes the stimulus file.
 3. Optionally enter a stimulus file in the second field, or press **Stim…**. A stimulus file is a TOML file that **you write** (section 7) to feed the program serial input, ADC values, pin levels and so on; none is supplied with your program, and you can leave the field empty to run without one. The **Stim…** dialog opens in the folder of the stimulus file already named, else in the program's folder, else in the repository's `tests/sim` folder, which holds working examples. The small **x** beside the field clears it. **Browse hex/elf/cof…** likewise opens in the program's folder. The stimulus is read when you press **Load**, so choosing one after loading needs another **Load**.
 4. Press **Load**.
 
-The status line then reads `loaded <path> (N symbols, M variables)` followed by a note when something is missing: `no .elf beside the hex: no source view or variables`, or `ELF has no source lines (build with basil -g or xc8-cc -g)`. An error (for example a bad stimulus file) is shown there and nothing is loaded.
+The status line then reads `loaded <path> (N symbols, M variables)` followed by a note when something is missing: `no .elf beside the hex: no source view or variables`, or `ELF has no source lines (build with basil -g or xc8-cc -g)`. An error (for example a bad stimulus file) is shown there; a program that was already loaded stays, paused where it was. The device box and the path fields keep what you entered, so you can correct it and press **Load** again; while the box names another part than the loaded one, `loaded: <part>` is shown beside it.
 
 If the ELF holds variables, the **Variables** tab is selected automatically.
 

@@ -307,3 +307,24 @@ fn a_breakpoint_after_sleep_does_not_repeat_while_idle() {
     assert!(matches!(m.run(None, 10_000), picsim::machine::Stop::Cycles));
     assert!(m.cpu.pc > 1, "woke and went on");
 }
+
+/// A run's cycle limit holds in Sleep too (W12), and cutting the Sleep into short runs does not move the wake-up.
+#[test]
+fn a_run_does_not_sleep_past_its_end() {
+    for part in WINDOWED.into_iter().chain(SINGLE) {
+        let mut one = machine(part, &[SLEEP, NOP, BRA_SELF], &[("WDTE", 3)]);
+        w(&mut one, con0(part), 0x00);
+        while one.cpu.pc < 2 {
+            one.cpu.step(); // outside a run a step still jumps to the time-out
+        }
+        let mut m = machine(part, &[SLEEP, NOP, BRA_SELF], &[("WDTE", 3)]);
+        w(&mut m, con0(part), 0x00);
+        m.run(None, 1000);
+        assert_eq!(m.cpu.cycles, 1000, "{part}");
+        assert!(m.cpu.asleep());
+        while m.cpu.pc < 2 && m.cpu.cycles < 100_000 {
+            m.run(None, 1);
+        }
+        assert_eq!((m.cpu.cycles, m.cpu.pc), (one.cpu.cycles, one.cpu.pc), "{part}: the same wake-up");
+    }
+}
