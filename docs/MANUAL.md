@@ -756,6 +756,8 @@ readonly = false    # optional; true acknowledges writes but preserves register 
 
 The device has 256 byte registers and an eight-bit pointer. The first data byte after each write address selects the pointer; subsequent bytes write registers and advance it. Reads return the current register and advance the pointer. It wraps from 255 to 0 and persists across Stop and repeated Start, allowing the usual write-pointer / repeated-start / read transaction. Read-only writes still advance the pointer. An explicit simulator Reset restores the initial contents. The default `mode = "stream"` keeps the original fixed-list behavior; `readonly` requires memory mode. These devices are byte-level models without clock stretching or EEPROM write delays.
 
+**The I2C module of a Q41 as host** (`MODE` = `100`, 7-bit addresses) takes the address from either place the data sheet gives. With `ABD` = 0, as after a Reset, the program puts the address in `I2CxADB1` and sets `S`; a write to `I2CxTXB` is then always data and starts nothing. With `ABD` = 1 the write of the address to `I2CxTXB` starts the transfer, and `S` is ignored. A program that mixes the two up gets a note. The next transfer can be asked for with `S` while the Stop of the last one is still going out; with `ABD` = 1 wait for `PCIF` or `MMA` = 0 before the next address, or it stays in `I2CxTXB` (with a note). `ACNT` = 1 loads the count from the first byte after the address, in both directions. A transfer whose `I2CxCNT` is 0 ends after the address. 10-bit addresses, the multi-host modes, the bus time-out and an `I2CxCLK` other than FOSC/4 are not modelled, and a program that selects one of them gets a note.
+
 ## I2C host: `[[i2c_host]]`
 
 An external host that talks to a module in I2C client mode: the MSSP of a PIC18 Q10 or K22 or of a PIC16, described first, or the I2C module of a Q41 (below).
@@ -963,7 +965,7 @@ Models exist for the following; a register of anything else is plain storage tha
 | Program flash self-write | yes | yes | yes (64-byte blocks, TBLWT holding registers) | yes (the PIC16F153xx also honours the boot block, application block and SAF write protection fuses, `[A172]`) |
 | MSSP (SPI and I2C, host and client) | yes | — | MSSP1/2 | yes; byte level, no pin waveforms |
 | SPI host | via MSSP | yes | via MSSP | via MSSP |
-| I2C host | via MSSP | yes | via MSSP | via MSSP |
+| I2C host | via MSSP | yes, 7-bit addresses | via MSSP | via MSSP |
 | SPI client (against `[[spi_host]]`) | via MSSP | — | via MSSP | via MSSP |
 | I2C client (against `[[i2c_host]]`) | via MSSP | yes, byte level, no pin waveforms | via MSSP | via MSSP |
 | CCP1/2 and PWM3/4 | yes | CCP1 capture, compare and PWM; standalone 16-bit PWM1–3 (see below) | CCP1 to CCP5: capture, compare (with the special event trigger, which on CCP5 starts the ADC) and PWM with a single output | CCP1 to CCP4 (capture, compare, standard PWM) on PIC16F131xx, 132xx, 152xx, 153xx, 171xx and 183xx; standalone 10-bit PWM on 131xx, 152xx, 153xx (PWM3-6), 180x6 and 183xx; standalone two-output 16-bit PWM1/2 on 171xx and 132xx (see below) |
@@ -1152,9 +1154,11 @@ Continue, Pause, Restart and instruction breakpoints always work. For an XC-DSC 
 * conditions, hit counts and log messages on breakpoints;
 * data breakpoints on a global.
 
+For every program there is also the **Registers** list of the Variables view: the special function registers by peripheral, with their bit fields, which can be changed while the program is stopped.
+
 `docs/DAP.md` describes these for all the families.
 
-A basil program has no source lines: *Step Into* and *Step Over* go by instruction, the call stack shows addresses, and the Variables view is empty.
+A basil program has no source lines: *Step Into* and *Step Over* go by instruction, the call stack shows addresses, and the Variables view has the registers only.
 
 ## The core
 

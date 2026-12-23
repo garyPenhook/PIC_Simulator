@@ -1469,6 +1469,7 @@ impl Periph {
         for s in &self.sched {
             at(s.tick / 4);
         }
+        self.i2cqs.iter().filter_map(I2cQ::next_due).for_each(&mut at);
         if let Some(w) = &self.wdt {
             let (c0, c1) = (m.mem[w.con0], w.con1_value(&m.mem));
             if w.on(c0) {
@@ -3063,6 +3064,12 @@ impl Periph {
             k if wdt_dec(k).is_some_and(|s| s >= wdt::PSL) && self.wdt.is_some() => Some(self.wdt_value(wdt_dec(k).unwrap(), m, now)),
             _ => None,
         }
+    }
+
+    /// The count of the 16-bit timer whose low byte is at `low`: its high byte is a buffer that a read of the low byte fills (RD16, MD16).
+    pub fn timer_count(&self, low: usize, m: &DataMem) -> Option<u16> {
+        let t0 = self.t0.as_ref().filter(|t| t.l == low && t.wide(m)).map(|t| t.cnt);
+        t0.or_else(|| self.t1.iter().find(|t| t.l == low).map(|t| t.cnt))
     }
 
     pub fn is_stored(k: u8) -> bool {

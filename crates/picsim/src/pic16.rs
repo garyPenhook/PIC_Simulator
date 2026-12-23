@@ -3518,6 +3518,14 @@ impl Pic16 {
         }
     }
 
+    /// The count of the 16-bit timer whose low byte is at `low`, for a debugger that shows the two bytes as one number: what the
+    /// program gets when it reads the low byte and then the high one.
+    pub fn timer_count(&self, low: u32) -> Option<u16> {
+        let low = Pic16::phys(low);
+        let t0 = self.t0.as_ref().filter(|t| t.l == low && self.mem[t.c0] & 0x10 != 0).map(|t| t.cnt);
+        t0.or_else(|| self.t1.iter().find(|t| t.l == low).map(|t| t.cnt))
+    }
+
     // ----- hardware stack --------------------------------------------------------------------------------------
 
     fn stvren(&self) -> bool {

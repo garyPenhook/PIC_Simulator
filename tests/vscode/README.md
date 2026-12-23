@@ -20,6 +20,6 @@ The editor closes when the test completes. Check `workspace/smoke-results.log`
 under the temporary directory for `PASS 18F27Q10` and `PASS 16F17146`.
 Failures appear in the isolated profile's `logs/` directory. The test compiles
 real DWARF firmware and checks automatic extension activation, editor-managed
-launch and source breakpoints, stack frames, variables, source stepping,
+launch and source breakpoints, stack frames, variables, registers, source stepping,
 restart and disconnect. It uses VS Code APIs in a real desktop extension host;
 it does not inspect the rendered panels or simulate mouse/keyboard input.

@@ -519,10 +519,11 @@ NACKed and a read from nobody gives FFh.
   after the bus free time; the address moves to the shift register one SCL period after the Start (SCIF set, MMA = 1). SCL period =
   5 (4 with FME) x (BAUD + 1) cycles; I2CxCLK other than FOSC/4 logs a note and runs as FOSC/4.
 * `[A52]` at the 8th edge of a transmitted byte with TXBE = 1 and I2CxCNT != 0 the host sets MDR and stretches until TXB is written.
-* `[A53]` at the 9th edge after an ACK a pending TXB byte moves into the shift register and the count decrements; with nothing pending and
-  count 0, CNTIF is set and the Stop follows (RSEN = 0) or MDR is set (RSEN = 1).
+* `[A53]` with a count but nothing in TXB at the 9th edge (the count was written after the 8th) the host sets MDR and waits for TXB, as at the
+  8th. Sourced (36.3.12 p.616, 36.5.11 note 2 p.684, Figure 36-37): at the 9th edge, that of the address too, I2CxCNT = 0 sets CNTIF and ends the
+  transfer (Stop, or MDR with RSEN = 1), whatever is in TXB; otherwise the byte in TXB moves on and the count goes down.
 * `[A54]` a NACK from the client sets NACKIF and ACKSTAT; RSEN = 0 stops by itself, RSEN = 1 sets MDR and waits.
-* `[A55]` a TXB write or S = 1 at the MDR pause issues the Restart; RSCIF one SCL period later, the address moves to the shift register two periods later.
+* `[A55]` a TXB write (ABD = 1) or S = 1 (ABD = 0) at the MDR pause issues the Restart; RSCIF one SCL period later, the address moves to the shift register two periods later.
 * `[A56]` host receive: RXB/RXBF/count at the 8th edge, MDR stall at the 7th edge of the next byte while RXBF = 1; the 9th clock sends ACKDT
   (count != 0) or ACKCNT (count 0); a NACK before the count ends is a Stop; the host's own NACK sets NACKIF.
 * `[A57]` P = 1 while MMA = 1 stops within one SCL period and clears MDR.
@@ -531,6 +532,18 @@ NACKed and a read from nobody gives FFh.
 * `[A59]` TXB written with TXBE = 0 sets TXWE and NACKIF and is dropped; RXB read with RXBF = 0 sets RXRE and NACKIF and returns the old byte.
 * `[A60]` TXB written with EN = 0 or in a mode that is not modelled only fills TXB. The host with 10-bit addressing, the multi-host modes, bus time-out, collisions and
   clock stretching by a client are not modelled. The R bit does not follow an address the host mode sends (36.5.4 note 1).
+* Q41 I2C host, address buffers (36.3.8 p.612, 36.4.2 p.643, 36.4.2.3 p.648, 36.4.2.5 p.650, 36.4.2.7 p.652-656): with ABD = 0 the address comes
+  from I2CxADB1, a TXB write is always data, and software sets S: the Start after BFRE, or the Restart at its pause. With ABD = 1 the
+  address comes from TXB, whose write sets S, and software writes to S are ignored. S reads 1 until the condition is out.
+  ACNT = 1 (36.3.12.1 p.617): the first byte after the address, sent or received, goes to I2CxCNTL too; a count of 0 at the 9th edge of the address sets
+  CNTIF without ending the transfer, and the first byte received is answered with ACKDT.
+  * `[A198]` S = 1 while a Stop goes out is kept, and the Start follows after BFRE (the text has S wait for BFRE); with ABD = 1 a byte written to TXB meanwhile stays
+    there and starts nothing (36.5.1 p.669 has the write set S only with MMA = 0 or at a pause, and it may be data that comes late after a NACK). S = 1 at any other
+    time while the host runs, but for the pause for a Restart, does nothing and is not kept; a Start that S asked for is not taken back by S = 0 or CLRBF; a byte that was not sent (address refused, count 0) stays in TXB; the byte ACNT loads leaves I2CxCNTH alone and is not counted, as for
+    the client (`[A191]`). With ACNT = 1 and neither a count nor a byte in TXB at the 9th edge of the address nothing holds SCL (MDR needs a count), so the
+    transfer ends.
+  * Notes: S written with ABD = 1 or in the middle of a transfer; TXB written during a Stop with ABD = 1; TXB written with ABD = 0 while idle and no S within 100 SCL periods; the end of an ACNT transfer for want of a byte; I2CxBTOC selecting a clock.
+    Checked with an XC8 program (write, Restart and read, counted block) against a memory client; not compared with MDB or silicon.
 * Q41 I2C client modes (`periph/i2cq/client.rs`; DS40002214G 36.4.1 p.622-642, Figures 36-9, 36-10, 36-13 to 36-22, registers 36.5; `tests/i2cq_client.rs`): MODE 000 (four 7-bit
   addresses), 001 (two, masked), 010 (two 10-bit addresses) and 011 (one, masked), against the byte-level `[[i2c_host]]` script (`port` = I2C module). The edges have their times, but
   nothing is put on the pins.

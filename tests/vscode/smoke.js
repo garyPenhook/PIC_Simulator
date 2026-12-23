@@ -70,6 +70,15 @@ value = value + 1
                 variablesReference: scopes[1].variablesReference
             });
             assert(variables.variables.some(v => v.value.split(' ')[0] === '1'));
+            // the registers, by peripheral: a latch bit is set and seen in Watch
+            assert.deepStrictEqual([scopes[2].name, scopes[2].presentationHint], ['Registers', 'registers']);
+            const lines = async r => (await session.customRequest('variables', { variablesReference: r })).variables;
+            const port = (await lines(scopes[2].variablesReference)).find(v => v.name === 'Port C').variablesReference;
+            const latch = (await lines(port)).find(v => v.name === 'LATC').variablesReference;
+            await session.customRequest('setVariable', { variablesReference: latch, name: 'LATC3', value: '1' });
+            assert.strictEqual((await lines(port)).find(v => v.name === 'LATC').value, '0x08 LATC3');
+            assert.strictEqual((await session.customRequest('evaluate', { expression: 'LATC.LATC3' })).result, '1');
+            await session.customRequest('setVariable', { variablesReference: port, name: 'LATC', value: '0' });
             await session.customRequest('stepIn', { threadId: 1 });
             await stopped();
             frames = (await session.customRequest('stackTrace', { threadId: 1 })).stackFrames;
@@ -111,7 +120,7 @@ value = value + 1
             await vscode.debug.stopDebugging(session);
             await Promise.race([ended, new Promise((_, reject) => setTimeout(() => reject(new Error('Disconnect timed out')), 15000))]);
             vscode.debug.removeBreakpoints([breakpoint]);
-            console.log(`PASS VS Code host ${part}: launch, breakpoint, stack, variables, stepping, restart, conditions, log message, disconnect`);
+            console.log(`PASS VS Code host ${part}: launch, breakpoint, stack, variables, registers, stepping, restart, conditions, log message, disconnect`);
             fs.appendFileSync(path.join(directory, 'smoke-results.log'), `PASS ${part}\n`);
         }
     } finally {

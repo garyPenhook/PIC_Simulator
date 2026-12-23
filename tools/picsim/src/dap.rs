@@ -1,7 +1,9 @@
 //! Debug Adapter Protocol over stdin/stdout. Stdout contains protocol frames only.
 mod gate;
+mod regs;
 
 use gate::{Gate, Verdict};
+use regs::{REGS, Registers};
 use picsim::{
     LineStep, Machine, Stop,
     debugger::DataChange,
@@ -42,12 +44,13 @@ trait Core {
     fn prog(&self) -> &[u8];
     fn mem(&self) -> &[u8];
     fn peek(&self, addr: u32, len: usize) -> Vec<u8>;
+    fn timer_count(&self, low: u32) -> Option<u16>;
     fn frames(&self) -> Vec<Frame>;
     /// Every watched byte the last instruction changed.
     fn changes(&self) -> &[DataChange];
 }
 macro_rules! core {
-    ($t:ty, $m:ident, $prog:expr, $mem:expr) => {
+    ($t:ty, $m:ident, $prog:expr, $mem:expr, |$low:pat_param| $count:expr) => {
         impl Core for $t {
             fn debug(&self) -> &DebugInfo {
                 &self.debug
@@ -72,6 +75,11 @@ macro_rules! core {
             fn peek(&self, addr: u32, len: usize) -> Vec<u8> {
                 <$t>::peek(self, addr, len)
             }
+            fn timer_count(&self, $low: u32) -> Option<u16> {
+                let $m = self;
+                let _ = $m;
+                $count
+            }
             fn frames(&self) -> Vec<Frame> {
                 <$t>::frames(self)
             }
@@ -81,9 +89,9 @@ macro_rules! core {
         }
     };
 }
-core!(Machine, m, m.cpu.prog, m.cpu.m.mem);
-core!(Machine16, m, m.cpu.prog, m.cpu.mem);
-core!(MachineDs, m, m.cpu.prog_b, m.cpu.mem);
+core!(Machine, m, m.cpu.prog, m.cpu.m.mem, |low| m.cpu.timer_count(low));
+core!(Machine16, m, m.cpu.prog, m.cpu.mem, |low| m.cpu.timer_count(low));
+core!(MachineDs, m, m.cpu.prog_b, m.cpu.mem, |_| None);
 
 impl dyn Core + '_ {
     /// The whole data memory as the CPU reads it (`peek`: computed SFRs such as `PORTx` or a dsPIC UART status), for
@@ -108,7 +116,14 @@ impl dyn Core + '_ {
         }
         Ok(places)
     }
+    /// The bytes at `places`; of the two of a 16-bit timer, its count, not the buffer that its high byte is.
     fn read_bytes(&self, places: &[u32]) -> Vec<u8> {
+        if let [low, high] = *places
+            && high == low + 1
+            && let Some(count) = self.timer_count(low)
+        {
+            return count.to_le_bytes().to_vec();
+        }
         places.iter().flat_map(|&a| self.peek(a, 1)).collect()
     }
 }
@@ -127,7 +142,13 @@ impl Now<'_> {
     }
     fn show(&self, i: &Item) -> String {
         let d = self.core.debug();
-        d.show_item(i, &d.data_view(&self.core.view()), &d.rom_image(self.core.prog()), self.base(i))
+        let mut view = self.core.view();
+        if i.sfr && let Ok(p) = self.core.data_places(i, None) {
+            for (&a, b) in p.iter().zip(self.core.read_bytes(&p)) {
+                view[a as usize] = b;
+            }
+        }
+        d.show_item(i, &d.data_view(&view), &d.rom_image(self.core.prog()), self.base(i))
     }
 }
 impl Memory for Now<'_> {
@@ -174,6 +195,21 @@ impl Target {
             }
             m.cpu.settle();
         })
+    }
+    /// A register at `places` becomes `bytes`, written as the program would: on a dsPIC a word at a time, otherwise the high byte
+    /// first, which goes into a buffer where a register has one (`TMR1H`) until the low byte is written.
+    fn write_register(&mut self, places: &[u32], bytes: &[u8]) {
+        if let Self::Ds(m) = self {
+            for (a, b) in places.as_chunks::<2>().0.iter().zip(bytes.as_chunks::<2>().0).rev() {
+                m.cpu.wr16(a[0] as u16, u16::from_le_bytes([b[0], b[1]]));
+            }
+            m.cpu.settle();
+            return;
+        }
+        let (mut places, mut bytes) = (places.to_vec(), bytes.to_vec());
+        places.reverse();
+        bytes.reverse();
+        self.write_bytes(&places, &bytes);
     }
     fn sites(&self) -> Vec<u32> {
         target!(self, m, m.call_sites())
@@ -416,6 +452,7 @@ struct Adapter {
     points: Points,
     /// The structures and arrays shown since the program stopped, each at its address (never a frame offset).
     nodes: Vec<Item>,
+    registers: Registers,
 }
 fn string<'a>(a: &'a Value, key: &str) -> Result<&'a str, String> {
     a[key]
@@ -524,6 +561,10 @@ impl Adapter {
     }
     /// The variable, member or element labelled `name` under `reference`, as `variables` lists them.
     fn find(&self, reference: u64, name: &str) -> Result<Item, String> {
+        if reference >= REGS {
+            let lines = self.registers.lines(reference).ok_or("invalid variablesReference")?;
+            return lines.iter().find(|l| l.label == name).and_then(|l| l.item.clone()).ok_or("unknown register".into());
+        }
         if let Some(n) = reference.checked_sub(NODES) {
             let of = self.nodes.get(n as usize).ok_or("invalid variablesReference")?;
             // an element is found by its number, not by building every label of a long array
@@ -548,6 +589,47 @@ impl Adapter {
             self.nodes.push(item);
         }
         v
+    }
+    /// The lines of the Registers scope that open with `reference`.
+    fn register_lines(&self, reference: u64) -> Result<Vec<Value>, String> {
+        let t = self.stopped()?;
+        let core = t.core();
+        let names = Names { debug: t.debug(), dev: core.dev(), func: None, pc: None };
+        let lines = self.registers.lines(reference).ok_or("invalid variablesReference")?;
+        Ok(lines
+            .iter()
+            .map(|l| {
+                let mut v = json!({"name":l.label, "value":"", "variablesReference":l.opens});
+                if let Some(i) = &l.item {
+                    v["value"] = json!(self.show_register(core, i));
+                    // a variable of the same name is what Watch would show
+                    if names.means_register(&i.name) {
+                        v["evaluateName"] = json!(i.name);
+                    }
+                }
+                v
+            })
+            .collect())
+    }
+    fn show_register(&self, core: &dyn Core, i: &Item) -> String {
+        match core.data_places(i, None) {
+            Ok(p) => self.registers.show(i, &core.read_bytes(&p)),
+            Err(e) => format!("({e})"),
+        }
+    }
+    /// Write `text` to the register or field `name` under `reference`, as the program would.
+    fn set_register(&mut self, reference: u64, name: &str, text: &str) -> Result<Value, String> {
+        let i = self.find(reference, name)?;
+        let core = self.stopped()?.core();
+        let places = core.data_places(&i, None)?;
+        // PCL alone, or in PC or PCLAT: writing it is a jump
+        if ["PCL", "PCH"].iter().filter_map(|n| core.dev().find_sfr(n)).any(|s| places.contains(&s.addr)) {
+            return Err("the program counter cannot be set here".into());
+        }
+        let new = regs::encode(text, i.bits, &core.read_bytes(&places))?;
+        self.target.as_mut().ok_or("launch a program first")?.write_register(&places, &new);
+        let opens = if i.sfr { self.registers.opens(&i.name) } else { 0 };
+        Ok(json!({"value":self.show_register(self.target()?.core(), &i), "variablesReference":opens}))
     }
     /// `expression` in stack frame `a.frameId` (default: the innermost), with that frame's number counted from 0.
     fn compile(&self, expression: &str, a: &Value) -> Result<(Expr, usize), String> {
@@ -630,6 +712,7 @@ impl Adapter {
             let text = std::fs::read_to_string(path(stim, &cwd)).map_err(|e| e.to_string())?;
             target!(&mut t, m, m.load_stimulus(&text))?;
         }
+        self.registers = Registers::new(t.core().dev());
         self.target = Some(t);
         self.stop_on_entry = a["stopOnEntry"].as_bool().unwrap_or(true);
         self.configured = false;
@@ -763,7 +846,8 @@ impl Adapter {
                 }
                 Ok(
                     json!({"scopes":[{"name":"Locals", "presentationHint":"locals", "variablesReference":id*2, "expensive":false},
-                                     {"name":"Globals", "presentationHint":"globals", "variablesReference":id*2+1, "expensive":false}]}),
+                                     {"name":"Globals", "presentationHint":"globals", "variablesReference":id*2+1, "expensive":false},
+                                     {"name":"Registers", "presentationHint":"registers", "variablesReference":REGS, "expensive":true}]}),
                 )
             }
             "variables" => {
@@ -771,6 +855,9 @@ impl Adapter {
                 let reference = a["variablesReference"]
                     .as_u64()
                     .ok_or("variablesReference required")?;
+                if reference >= REGS {
+                    return Ok(json!({"variables":self.register_lines(reference)?}));
+                }
                 let items = if let Some(n) = reference.checked_sub(NODES) {
                     let of = self.nodes.get(n as usize).ok_or("invalid variablesReference")?;
                     // the editor opens a long array a piece at a time
@@ -800,6 +887,9 @@ impl Adapter {
             "setVariable" => {
                 let reference = a["variablesReference"].as_u64().ok_or("variablesReference required")?;
                 let t = self.stopped()?;
+                if reference >= REGS {
+                    return self.set_register(reference, string(a, "name")?, string(a, "value")?);
+                }
                 let v = self.find(reference, string(a, "name")?)?;
                 if v.bits.is_some() {
                     return Err("a bit-field cannot be set".into());
@@ -895,8 +985,12 @@ impl Adapter {
                 let now = Now { core: t.core(), frame };
                 if let Some(i) = e.item(&now)? {
                     let text = now.show(&i);
+                    let opens = if i.sfr { self.registers.opens(&i.name) } else { 0 };
                     let i = at_address(i.clone(), now.base(&i));
                     let mut v = self.entry(i, String::new());
+                    if opens != 0 {
+                        v["variablesReference"] = json!(opens); // into its bit fields
+                    }
                     v["result"] = json!(text);
                     if let Some(o) = v.as_object_mut() {
                         o.remove("value"); // that is what a variable calls it
@@ -1511,6 +1605,148 @@ mod tests {
             a.request("setInstructionBreakpoints", &json!({"breakpoints":[{"instructionReference":at(1), "logMessage":"slept"}, {"instructionReference":at(2), "hitCondition":"3"}]})).unwrap();
             let (reason, _, out) = go(&mut a, "continue");
             assert_eq!((reason, out.len()), ("breakpoint", 3), "{part}: {out:?}");
+        }
+    }
+
+    const PARTS: [(&str, &str); 3] = [("xc8_types_q10.elf", "18F27Q10"), ("xc8_types_p16.elf", "16F17146"), ("xcdsc_frames.elf", "DSPIC33CK64MC105")];
+    fn open(a: &mut Adapter, reference: &Value) -> Vec<Value> {
+        a.request("variables", &json!({"variablesReference":reference})).unwrap()["variables"].as_array().unwrap().clone()
+    }
+    fn named(v: &[Value], name: &str) -> Value {
+        v.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("no {name} in {v:?}")).clone()
+    }
+    /// The registers of a peripheral.
+    fn group(a: &mut Adapter, name: &str) -> (Value, Vec<Value>) {
+        let scopes = a.request("scopes", &json!({"frameId":1})).unwrap();
+        let s = &scopes["scopes"][2];
+        assert_eq!((&s["name"], &s["presentationHint"], &s["expensive"]), (&json!("Registers"), &json!("registers"), &json!(true)));
+        let all = open(a, &s["variablesReference"]);
+        let r = named(&all, name)["variablesReference"].clone();
+        let v = open(a, &r);
+        (r, v)
+    }
+    fn put(a: &mut Adapter, reference: &Value, name: &str, value: &str) -> Result<Value, String> {
+        a.request("setVariable", &json!({"variablesReference":reference, "name":name, "value":value}))
+    }
+
+    #[test]
+    fn registers_open_by_peripheral_into_their_fields() {
+        for (name, part) in PARTS {
+            let mut a = session(name, part);
+            let (r, regs) = group(&mut a, "Port C");
+            let tris = named(&regs, "TRISC");
+            assert_eq!(tris["evaluateName"], "TRISC", "{part}");
+            // every register shows the value that Watch gives for the name
+            let all = a.request("scopes", &json!({"frameId":1})).unwrap()["scopes"][2]["variablesReference"].clone();
+            for g in open(&mut a, &all) {
+                assert!(g["evaluateName"].is_null() && g["variablesReference"].as_u64() >= Some(REGS), "{g}");
+                for x in open(&mut a, &g["variablesReference"]) {
+                    let e = x["evaluateName"].as_str().unwrap();
+                    let first = x["value"].as_str().unwrap().split(' ').next().unwrap().to_string();
+                    let watch = a.request("evaluate", &json!({"expression":e})).unwrap();
+                    if e != "PC" {
+                        assert!(watch["result"].as_str().unwrap().contains(&first), "{part} {e}: {first}, {watch}");
+                        assert_eq!(watch["variablesReference"], x["variablesReference"], "{part} {e}");
+                    }
+                    // the fields of a few of them: each evaluation reads the whole memory
+                    if x["variablesReference"] != 0 && ["CPU", "Timer 1", "Port C"].iter().any(|n| g["name"] == *n) {
+                        for f in open(&mut a, &x["variablesReference"]) {
+                            let e = f["evaluateName"].as_str().unwrap();
+                            let first = f["value"].as_str().unwrap().split(' ').next().unwrap().to_string();
+                            if f["name"] != "PCL" && f["name"] != "PCH" {
+                                assert!(show(&mut a, e).contains(&first), "{part} {e}: {first}");
+                            }
+                        }
+                    }
+                }
+            }
+            // a register, then one of its bits
+            assert_eq!(put(&mut a, &r, "LATC", "0x05").unwrap()["value"], "0x05 LATC2 LATC0".replace("0x05", if part.starts_with("DS") { "0x0005" } else { "0x05" }), "{part}");
+            let lat = put(&mut a, &r, "LATC", "0").unwrap()["variablesReference"].clone();
+            assert_eq!(put(&mut a, &lat, "LATC1", "1").unwrap(), json!({"value":"1", "variablesReference":0}), "{part}");
+            assert_eq!(show(&mut a, "LATC"), if part.starts_with("DS") { "2 (0x0002)" } else { "2 (0x02)" }, "{part}");
+            for (r, name, value, why) in [(&r, "LATC", "0x10000", "does not fit"), (&lat, "LATC1", "2", "does not fit"), (&r, "LATC", "x", "not a number"), (&r, "LATQ", "1", "unknown register")] {
+                let e = put(&mut a, r, name, value).unwrap_err();
+                assert!(e.contains(why), "{part}: {e}");
+            }
+            // a bit of a register can be watched
+            let id = a.request("dataBreakpointInfo", &json!({"variablesReference":lat, "name":"LATC1"})).unwrap();
+            assert!(id["dataId"].as_str().unwrap().ends_with(":1:2"), "{part}: {id}");
+            // the list says nothing while the program runs; its references are good again afterwards
+            a.request("continue", &json!({"threadId":1})).unwrap();
+            assert_eq!(a.request("variables", &json!({"variablesReference":r})).unwrap_err(), "notStopped");
+            assert_eq!(put(&mut a, &r, "LATC", "0").unwrap_err(), "notStopped");
+            a.request("pause", &json!({})).unwrap();
+            assert!(!open(&mut a, &r).is_empty(), "{part}");
+            assert!(a.request("variables", &json!({"variablesReference":REGS + 100_000})).is_err());
+        }
+    }
+
+    #[test]
+    fn a_timer_is_set_as_a_whole_and_counts_on() {
+        for (name, part) in PARTS {
+            let mut a = session(name, part);
+            let (r, regs) = group(&mut a, "Timer 1");
+            let con = named(&regs, "T1CON")["variablesReference"].clone();
+            if part.starts_with("DS") {
+                put(&mut a, &r, "PR1", "0xFFFF").unwrap();
+                put(&mut a, &con, "TON", "1").unwrap();
+            } else {
+                put(&mut a, &r, "T1CLK", "1").unwrap(); // Fosc/4
+                put(&mut a, &con, "RD16", "1").unwrap(); // TMR1H is a buffer, written with TMR1L
+                put(&mut a, &con, "ON", "1").unwrap();
+            }
+            assert_eq!(put(&mut a, &r, "TMR1", "0x12F0").unwrap()["value"], "0x12F0 (4848)", "{part}");
+            assert!(named(&open(&mut a, &r), "T1CON")["value"].as_str().unwrap().contains("ON"), "{part}");
+            let from: u64 = show(&mut a, "cycles").parse().unwrap();
+            for _ in 0..12 {
+                a.request("next", &json!({"threadId":1, "granularity":"instruction"})).unwrap();
+                while a.advance().is_none() {}
+            }
+            let ran = show(&mut a, "cycles").parse::<u64>().unwrap() - from;
+            let now = u64::from_str_radix(&named(&open(&mut a, &r), "TMR1")["value"].as_str().unwrap()[2..6], 16).unwrap();
+            assert!(ran >= 12 && now.abs_diff(0x12F0 + ran) <= 2, "{part}: {now:X} after {ran} cycles");
+            assert_eq!(show(&mut a, "TMR1 > 0x12F0"), "true", "{part}: TMR1 in an expression");
+            assert!(show(&mut a, "TMR1").contains(&format!("(0x{now:04X})")), "{part}: {} in Watch", show(&mut a, "TMR1"));
+        }
+    }
+
+    #[test]
+    fn the_program_counter_is_shown_and_not_set() {
+        for (name, part, outer, inner) in [("xc8_types_q10.elf", "18F27Q10", "PCLAT", "PCL"), ("xc8_types_p16.elf", "16F17146", "PCL", ""), ("xcdsc_frames.elf", "DSPIC33CK64MC105", "PC", "PCH")] {
+            let mut a = session(name, part);
+            let pc = show(&mut a, "pc");
+            let (r, regs) = group(&mut a, "CPU");
+            assert!(put(&mut a, &r, outer, "0x20").unwrap_err().contains("program counter"), "{part}");
+            if !inner.is_empty() {
+                let r = named(&regs, outer)["variablesReference"].clone();
+                assert!(put(&mut a, &r, inner, "0x20").unwrap_err().contains("program counter"), "{part}");
+            }
+            assert_eq!(show(&mut a, "pc"), pc, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_register_that_a_variable_hides_is_not_offered_to_watch() {
+        for (name, part) in TYPES {
+            let mut a = session(name, part);
+            let rename = |a: &mut Adapter, to: &str| {
+                let d = target!(a.target.as_mut().unwrap(), m, &mut m.debug);
+                d.vars.iter_mut().find(|v| v.name == "col" || v.name == "status").unwrap().name = to.into();
+            };
+            let fields = |a: &mut Adapter| {
+                let status = named(&group(a, "CPU").1, "STATUS");
+                let z = named(&open(a, &status["variablesReference"]), "Z");
+                (status, z)
+            };
+            let (status, z) = fields(&mut a);
+            assert_eq!((&status["evaluateName"], &z["evaluateName"]), (&json!("STATUS"), &json!("STATUS.Z")), "{part}");
+            rename(&mut a, "status");
+            let (hidden, bit) = fields(&mut a);
+            assert!(hidden["evaluateName"].is_null() && bit["evaluateName"].is_null(), "{part}: {hidden} {bit}");
+            assert_eq!(hidden["value"], status["value"], "{part}: the register itself is still shown");
+            rename(&mut a, "col");
+            assert_eq!(fields(&mut a).0["evaluateName"], "STATUS", "{part}");
         }
     }
 }

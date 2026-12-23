@@ -191,7 +191,6 @@ impl I2cQ {
 
     pub(super) fn client_sync(&mut self, m: &DataMem, now: u64, log: &mut Log<(u8, u64, I2cEv)>) {
         self.csd = m.mem[self.con1] & 1 != 0;
-        self.acnt = m.mem[self.con2] & 0x80 != 0;
         while let Some(t) = self.cl.due
             && t <= now
         {
@@ -376,7 +375,7 @@ impl I2cQ {
     }
 
     /// A data byte `b` was moved: count it, or load the count from it (ACNT, first byte).
-    fn count(&mut self, first: bool, b: u8) {
+    pub(super) fn count(&mut self, first: bool, b: u8) {
         if first && self.acnt {
             self.cnt_v = self.cnt_v & 0xFF00 | u16::from(b);
         } else {

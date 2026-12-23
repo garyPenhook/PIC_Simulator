@@ -61,6 +61,22 @@ class Client:
                 self.p.wait()
 
 
+def registers(c, scope):
+    """The registers by peripheral: open Port C, set a latch bit, read it back in Watch."""
+    assert scope['name'] == 'Registers' and scope['expensive'], scope
+    def lines(reference):
+        return {v['name']: v for v in c.request('variables', {'variablesReference':reference})['variables']}
+    groups = lines(scope['variablesReference'])
+    assert {'CPU', 'Interrupts', 'Timer 1', 'UART 1', 'ADC'} <= groups.keys(), groups.keys()
+    port = groups['Port C']['variablesReference']
+    latch = lines(port)['LATC']
+    assert latch['evaluateName'] == 'LATC' and 'LATC3' in lines(latch['variablesReference']), latch
+    c.request('setVariable', {'variablesReference':latch['variablesReference'], 'name':'LATC3', 'value':'1'})
+    assert lines(port)['LATC']['value'].split()[1:] == ['LATC3'], lines(port)['LATC']
+    c.request('setVariable', {'variablesReference':port, 'name':'LATC', 'value':'0'})
+    assert c.request('evaluate', {'expression':'LATC'})['result'].split()[0] == '0'
+
+
 def conditions(binary, basil, part, d, head):
     """Conditional and hit-count breakpoints, log messages, and an array that opens in the editor."""
     src = d / 'cond.bas'
@@ -153,6 +169,7 @@ value = value + 1
             variables = c.request('variables', {'variablesReference':scopes[1]['variablesReference']})['variables']
             assert any(v['value'].split()[0]=='1' for v in variables), variables
             assert c.request('evaluate', {'expression':'value'})['result'].split()[0] == '1'
+            registers(c, scopes[2])
             assert c.request('evaluate', {'expression':'value + 1'})['result'].split()[0] == '2'
             c.request('evaluate', {'expression':'nosuch + 1'}, success=False)
             c.request('stepIn', {'threadId':1})
@@ -203,7 +220,7 @@ value = value + 1
             assert c.event('stopped')['reason']=='pause'
         finally:
             c.close()
-        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, restart, pause, conditions, log messages, arrays')
+        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, restart, pause, conditions, log messages, arrays, registers')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)

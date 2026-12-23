@@ -17,7 +17,7 @@ second can finish in milliseconds, or be paced to real time.
 |---|---|---|
 | `pic-sim` | Window (egui) | Load a program, run and step it by instruction or source line, set breakpoints, watch registers, memory and variables, wire LEDs and an OLED display to pins, time code with a stopwatch |
 | `basil-sim` | Command line | Run for a number of cycles or until a symbol is reached, then print variables, serial/SPI/I2C traffic, pin changes and the OLED picture; drive scripted tests and benchmarks |
-| `basil-sim-dap` | DAP server | Breakpoints with conditions, hit counts and log messages, stepping, stack frames and typed variables that open into members and elements, from VS Code |
+| `basil-sim-dap` | DAP server | Breakpoints with conditions, hit counts and log messages, stepping, stack frames and typed variables that open into members and elements, and the registers by peripheral with their bit fields, from VS Code |
 
 All three use the same simulated parts and read the same TOML **stimulus** file, which says what the outside world does
 to the pins, serial receiver, ADC and so on.

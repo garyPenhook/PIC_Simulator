@@ -52,6 +52,38 @@ the session stays stopped so you can inspect variables or restart. A firmware
 `__halt`; Pause stops it. Run control yields every 256 instructions so Pause and
 Disconnect remain responsive even for endless firmware loops.
 
+## Registers
+
+While the program is stopped, the Variables view has a **Registers** list under Locals and Globals. It holds the special function
+registers of the part by peripheral (`ADC`, `I2C 1`, `Interrupts`, `Port B`, `Timer 1` ...), in alphabetical order:
+
+```text
+Registers
+  I2C 1
+    I2C1CON0 = 0xCC EN RSEN MDR MODE=4
+      EN = 1
+      ...
+      MODE = 4 (0b100)
+  Timer 1
+    TMR1 = 0x130C (4876)
+```
+
+* A register shows its value in hex and the bit fields that are not 0. It opens into all of its fields. Registers in Watch open too.
+* Registers that belong together are one line that opens into its bytes: `TMR1` holds `TMR1L` and `TMR1H`. For a 16-bit timer
+  it shows the count the timer is at, also where `TMR1H` is only a buffer (`RD16` = 1). The name works in expressions as well: `TMR1 > 1000`.
+* Reading has no side effects: a receive buffer keeps its byte.
+* **Set Value** on a register or a field takes a decimal, `0x` or `0b` number (`true` and `false` too for a single bit). It writes as an
+  instruction of the program would: only the bits that can be written change, and the peripheral reacts, so a write to a transmit
+  buffer sends the byte. A field is written with the rest of its register as it reads, as `BSF` does; on `PORTB` that is what the pins
+  read. Set latch bits in `LATB`. The two bytes of a register such as `TMR1` are written high byte first. The program counter cannot
+  be set.
+* **Break on Value Change** works on a register or a field, as on a variable.
+* When the program has a variable of the same name (in any letter case), an expression means the variable. The register is then not
+  offered for Watch, and is read here.
+* The addresses that stand for indirect access (`INDF0`, `POSTINC0` ...) are not listed.
+
+The groups come from the register names. On a Q41 the `CLC` and `DMA` lists show the unit that `CLCSELECT` or `DMASELECT` selects.
+
 ## Conditions, hit counts and log messages
 
 Right-click a breakpoint and choose **Edit Breakpoint**, or right-click the margin and choose **Add Conditional
@@ -75,7 +107,7 @@ An expression can use:
 
 * variables, members, elements and bits: `count`, `pt.x`, `sh.tag[i + 1]`, `flags.3`; the locals are those of the call
   that was reached. `name@file.c` picks a variable by its source file;
-* registers and their fields: `PORTB`, `T1CON.ON`; `pc` and `cycles`, unless the program has a variable of that name,
+* registers and their fields: `PORTB`, `T1CON.ON`, `TMR1` for its two bytes (an enumerator of that name comes first); `pc` and `cycles`, unless the program has a variable of that name,
   which then goes first;
 * numbers `10`, `0x1F`, `$1F`, `0b101`, `1.5`, `'c'`, `true`, `false`, and the names of an enumeration;
 * the operators of C with their precedence (`+ - * / % << >> & | ^ ~ ! < <= > >= == != && ||` and parentheses), and the
@@ -99,6 +131,7 @@ not record where a block ends, so for a name declared again inside its own block
   stepIn and next. With no source table these two fall back to instruction stepping.
 * Stack traces and scopes for live hardware-stack frames; globals, locals and
   parameters use the simulator's typed DWARF formatting and software-frame bases.
+* The registers by peripheral, in a scope of their own (above); setVariable on a register or a bit field.
 * A structure, union or array opens into its members or elements, in the Variables
   view and in Watch, as deep as it goes. A long array is sent in the pieces the editor
   asks for (`indexedVariables`, `start`, `count`).
@@ -122,7 +155,7 @@ Addresses use native PC units: bytes on PIC18, words on PIC16. Lines and columns
 are one-based and source paths are native filesystem paths. Optimized code can
 merge lines or inline calls; build with `-O0` to retain routine boundaries.
 
-Memory editing, disassembly requests and reverse execution are not advertised.
+A memory view, disassembly requests and reverse execution are not advertised.
 Unsupported requests return failed responses; unsupported source breakpoints are
 unverified. The core still supports the GUI's editing/watchpoint/VCD features.
 
@@ -132,10 +165,10 @@ unverified. The core still supports the GUI's editing/watchpoint/VCD features.
 `python3 tests/dap/run.py` compiles real `-g -O0` firmware and exercises complete
 PIC18 and PIC16 sessions, including breakpoints, stack frames, variables,
 step into/out, halt inspection, restart, pausing endless firmware, conditions, hit
-counts, log messages and arrays. It needs
+counts, log messages, arrays and registers. It needs
 the sibling compiler's release binary; `--basil` and `--adapter` override paths.
 
 `tests/vscode/smoke.js` also exercises the launcher in the actual VS Code
 extension host on both cores. See `tests/vscode/README.md` for the isolated
 editor invocation. This covers extension activation and editor-managed launch,
-breakpoints, stack/variables, stepping, restart, a condition, a log message and disconnect.
+breakpoints, stack/variables, registers, stepping, restart, a condition, a log message and disconnect.

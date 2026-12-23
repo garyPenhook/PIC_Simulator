@@ -593,6 +593,12 @@ impl Pic18 {
         }
     }
 
+    /// The count of the 16-bit timer whose low byte is at `low`, for a debugger that shows the two bytes as one number: what the
+    /// program gets when it reads the low byte and then the high one.
+    pub fn timer_count(&self, low: u32) -> Option<u16> {
+        self.p.timer_count(low as usize, &self.m)
+    }
+
     pub fn write(&mut self, a: u32, v: u8) {
         self.m.note_access(a);
         let i = a as usize;

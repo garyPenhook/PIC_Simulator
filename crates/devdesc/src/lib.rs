@@ -9,6 +9,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod peripherals;
+pub use peripherals::{Entry, Group};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub device: Info,

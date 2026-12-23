@@ -90,7 +90,7 @@ These are bounded follow-on tasks, not claims of complete silicon coverage:
 * PIC16: physical MSSP SPI/I2C waveforms.
 * MSSP (Q10/K22): 7-bit I2C client mode against a byte-level `[[i2c_host]]` is done (`[A160]`-`[A164]`, general call `[A167]`, host waveforms on the pins), and so are the 10-bit client modes (`[A168]`). Left: SBCDE, Sleep
   wake-up on an address match, firmware-driven pin levels read back by the client module (SCL held low by an outside `[[pin]]` is done, `[A165]`; SDA held low, as data bits and a read acknowledge, `[A166]`), PIC16 `[[i2c_host]]` pin waveforms (byte level is done). The SPI client modes are done against a byte-level `[[spi_host]]` (`[A194]`-`[A197]`); left: SCK, SDI and SS taken from the pins.
-* Q41 I2C: the client modes are done against `[[i2c_host]]` (`[A188]`-`[A193]`, byte level). Left: host with 10-bit addressing, multi-host modes, bus time-out, wake-up from Sleep,
+* Q41 I2C: the 7-bit host is done with both address sources and the count load (`[A51]`-`[A60]`, `[A198]`), and the client modes against `[[i2c_host]]` (`[A188]`-`[A193]`, byte level). Left: host with 10-bit addressing, multi-host modes, bus time-out, wake-up from Sleep,
   pin waveforms. Q41 SPI: client mode.
 * K22: half- and full-bridge PWM of the ECCPs, external Timer0 clock, remaining analog peripherals.
 * Across families: I2C arbitration, oscillator start-up/fail-safe behavior and electrical/analog behavior.

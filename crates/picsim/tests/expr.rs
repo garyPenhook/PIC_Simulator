@@ -2,7 +2,7 @@
 //! bit-fields, arrays, built by XC8 for a PIC18 and a PIC16) after they have run into their final loop.
 
 use devdesc::Device;
-use picsim::debuginfo::{DebugInfo, Item, Place};
+use picsim::debuginfo::{DebugInfo, Form, Item, Place};
 use picsim::expr::{Expr, Memory, Names, Value};
 use picsim::machine16::Machine16;
 use picsim::Machine;
@@ -174,4 +174,32 @@ fn a_local_hides_a_global_of_another_case_in_a_language_without_case() {
     assert_eq!(place(&d), picsim::debuginfo::Place::At(0x222), "C: the exact name");
     d.ignore_case = true;
     assert_eq!(place(&d), picsim::debuginfo::Place::At(0x111));
+}
+
+#[test]
+fn the_program_s_own_names_come_before_a_register_of_two_bytes() {
+    for mut p in parts() {
+        let low = p.dev.find_sfr("TMR1L").unwrap().addr as usize;
+        (p.mem[low], p.mem[low + 1]) = (0x34, 0x12);
+        assert_eq!(p.int("TMR1"), 0x1234, "two registers read as one");
+        let means = |p: &Part, n: &str| Names { debug: &p.debug, dev: &p.dev, func: None, pc: None }.means_register(n);
+        assert!(means(&p, "TMR1") && means(&p, "TMR1L") && means(&p, "T1CON.ON") && !means(&p, "TMR9"));
+        assert_eq!(p.int("tmr1 >> 8"), 0x12);
+        // enum { RED, TMR1 = 5, BLUE }
+        let col = p.debug.vars.iter_mut().find(|v| v.name == "col").unwrap();
+        let Form::Enum(names) = &mut col.layout.form else { panic!("{:?}", col.layout.form) };
+        names.iter_mut().find(|n| n.1 == "GREEN").unwrap().1 = "TMR1".into();
+        assert!(p.is("col == TMR1"), "the enumerator");
+        assert_eq!(p.int("TMR1L"), 0x34);
+        assert!(!means(&p, "TMR1") && means(&p, "TMR1L"));
+        col_as(&mut p, "tmr1");
+        assert_eq!(p.int("TMR1"), 5, "a variable, however it is written");
+        p.debug.vars.iter_mut().find(|v| v.name == "tmr1").unwrap().name = "t1con".into();
+        assert!(!means(&p, "T1CON.ON"), "the field of a register that a variable hides");
+    }
+}
+
+/// The variable `col` under another name.
+fn col_as(p: &mut Part, name: &str) {
+    p.debug.vars.iter_mut().find(|v| v.name == "col").unwrap().name = name.into();
 }

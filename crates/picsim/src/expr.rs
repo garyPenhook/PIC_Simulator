@@ -404,6 +404,14 @@ impl Parser {
 
 // ----- names --------------------------------------------------------------------------------------------------------
 
+fn register_bytes(s: &devdesc::Sfr) -> u32 {
+    u32::from(s.width).div_ceil(8).max(1)
+}
+
+fn register_item(name: &str, addr: u32, bytes: u32) -> Item {
+    Item { sfr: true, ..Item::new(name.into(), Place::At(addr), false, Ty::unsigned(bytes)) }
+}
+
 impl Names<'_> {
     /// The variable `name`, or `name@file.c` for the global of that file. An exact name wins over one that differs in case only
     /// (BASIC ignores case, C does not), and a local hides a global. An error when the routine declares it in several blocks and
@@ -436,8 +444,22 @@ impl Names<'_> {
     }
 
     fn register(&self, name: &str) -> Option<Item> {
-        let s = self.dev.find_sfr(name)?;
-        Some(Item { sfr: true, ..Item::new(s.name.clone(), Place::At(s.addr), false, Ty::unsigned(u32::from(s.width).div_ceil(8).max(1))) })
+        self.dev.find_sfr(name).map(|s| register_item(&s.name, s.addr, register_bytes(s)))
+    }
+
+    /// Several registers with one name: `TMR1` = `TMR1L`, `TMR1H`.
+    fn joined(&self, name: &str) -> Option<Item> {
+        let j = self.dev.joined.iter().find(|j| j.name.eq_ignore_ascii_case(name))?;
+        let members: Option<Vec<u32>> = j.members.iter().map(|m| self.dev.find_sfr(m).map(register_bytes)).collect();
+        Some(register_item(&j.name, j.addr, members?.iter().sum()))
+    }
+
+    /// `name` (`TMR1`, or a field, `T1CON.ON`) means the register in every routine: no variable of the program goes by it, in whatever
+    /// letters, and no enumerator that `bind` finds first.
+    pub fn means_register(&self, name: &str) -> bool {
+        let name = name.split('.').next().unwrap_or(name);
+        !self.debug.vars.iter().any(|v| v.name.eq_ignore_ascii_case(name))
+            && (self.register(name).is_some() || self.enumerator(name).is_none() && self.joined(name).is_some())
     }
 
     /// The value of an enumerator of any enumeration the program's variables use.
@@ -540,6 +562,8 @@ fn bind(n: Node, names: &Names<'_>) -> Result<Node, String> {
                 Node::Item(Box::new(i))
             } else if let Some(v) = names.enumerator(&n) {
                 Node::Const(Value::Int(i128::from(v)))
+            } else if let Some(i) = names.joined(&n) {
+                Node::Item(Box::new(i))
             } else if n.eq_ignore_ascii_case("true") || n.eq_ignore_ascii_case("false") {
                 Node::Const(Value::Bool(n.eq_ignore_ascii_case("true")))
             } else {
