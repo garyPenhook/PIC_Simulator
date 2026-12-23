@@ -95,3 +95,27 @@ fn the_report_of_a_pic16_shows_its_buses_pins_and_board() {
     assert!(line("led RUN (RC0, active high): ON").contains(" 1 changes: 1@"), "{}", line("led RUN"));
     assert!(line("oled1 SSD1306").contains("0x3c on SCL RC3 SDA RC4 (I2C1): display on"), "{}", line("oled1"));
 }
+
+/// XC8 puts an array that does not fit a bank at a linear address (2000h up), so `--dump` has to read there too.
+#[test]
+fn dump_reads_the_linear_memory_of_a_pic16() {
+    let dev = devdesc::Device::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../devices/16F17146.toml")).unwrap();
+    let mut c = Code { dev: &dev, words: Vec::new() };
+    // the last general-purpose byte of bank 0 and the first of bank 1 are neighbours in linear memory (204Fh, 2050h)
+    for (a, v) in [(0x6Fu16, 0x12u16), (0xA0, 0x34)] {
+        c.words.extend([0x0140 | a >> 7, 0x3000 | v, 0x0080 | a & 0x7F]);
+    }
+    let dir = std::env::temp_dir().join(format!("picsim-linear-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.hex"), hex(&c.words)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_basil-sim"))
+        .arg(dir.join("p.hex"))
+        .args(["--device", "16F17146", "--max-cycles", "20", "--dump", "0x204F:2,0x6F,0xA0"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = String::from_utf8_lossy(&out.stdout);
+    for want in ["0x204F = 13330  (12 34)", "0x6F = 18  (12)", "0xA0 = 52  (34)"] {
+        assert!(text.lines().any(|l| l == want), "no {want:?} in\n{text}");
+    }
+}

@@ -835,7 +835,7 @@ impl Pic16 {
                 for r in regs {
                     p.core[r] = true;
                 }
-                for r in [a.con, a.resl, a.resh] {
+                for r in a.results() {
                     p.adc_reg[r] = true;
                 }
                 p.adc = Some(a);
@@ -1420,6 +1420,12 @@ impl Pic16 {
                     let (now, v) = (self.cycles, v & self.implemented[a]);
                     if let Some(x) = self.adc.as_mut() {
                         x.write_con(&mut self.mem, v, now, &mut self.notes);
+                    }
+                } else if self.adc.as_ref().and_then(Adc::comp_regs).is_some_and(|(con2, stat)| a == con2 || a == stat) {
+                    self.sync_adc();
+                    let v = v & self.implemented[a];
+                    if let Some(x) = self.adc.as_mut() {
+                        x.write_comp(&mut self.mem, a, v);
                     }
                 } else if self.clb_reg[a] {
                     self.clb_write(a, v);
@@ -2790,9 +2796,14 @@ impl Pic16 {
     /// `raise_flag`, so it is a request arriving while the program runs, `[A108]`).
     fn sync_adc(&mut self) {
         let Some(a) = self.adc.as_mut() else { return };
+        let tflag = a.comp.as_ref().map(|k| (k.tflag.addr, k.tflag.mask));
         let (flag, mut ev) = ((a.flag.addr, a.flag.mask), Vec::new());
-        if a.sync(&mut self.mem, self.cycles, &mut ev) {
+        let (done, threshold) = a.sync(&mut self.mem, self.cycles, &mut ev);
+        if done {
             self.raise_flag(flag);
+        }
+        if let Some(f) = tflag.filter(|_| threshold) {
+            self.raise_flag(f);
         }
     }
 
@@ -2854,6 +2865,29 @@ impl Pic16 {
     pub fn i2c_host(&mut self, num: u8, h: crate::periph::I2cHost) -> bool {
         self.due = 0;
         if let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) { s.host = Some(h); true } else { false }
+    }
+
+    /// Set the external host that drives the SPI client modes of MSSP `num` (1-based). False when the part has no such MSSP.
+    pub fn spi_host(&mut self, num: u8, h: crate::periph::SpiHost) -> bool {
+        self.due = 0;
+        let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) else { return false };
+        s.set_spi_host(Some(h));
+        true
+    }
+
+    /// The next clock edge an external SPI host gives a client, in Sleep too.
+    fn next_spi_client(&self) -> Option<u64> {
+        self.mssps.iter().filter_map(Mssp::spi_client_due).min()
+    }
+
+    /// Asleep: the SPI clients go on with the clock of their host and SSPxIF can wake the part.
+    fn sync_spi_clients(&mut self) {
+        for i in 0..self.mssps.len() {
+            let (fl, mut ev) = (self.mssps[i].sspif(), Vec::new());
+            let before = self.mem[fl.0] & fl.1 != 0;
+            self.mssps[i].spi_client_sync(&mut self.mem, self.cycles, &mut ev, &mut self.spi_log, &mut self.notes);
+            self.mssp_flag_after(fl, before);
+        }
     }
 
     /// A register read as the program sees it (for tests and tools): the models are brought to the current cycle first.
@@ -3655,7 +3689,7 @@ impl Pic16 {
             n.reset(&mut self.mem);
         }
         if let Some(a) = self.adc.as_mut() {
-            a.end = None; // a conversion in flight is lost; ADRES is a register with a reset value
+            a.reset(); // a conversion in flight is lost; ADRES is a register with a reset value
         }
         for u in &mut self.uarts {
             (u.tsr_end, u.pending, u.rx_cur, u.asleep) = (None, None, None, false);
@@ -3876,7 +3910,7 @@ impl Pic16 {
             // any peripheral may still raise a flag: dead only with no interrupt enabled
             return self.irq.iter().all(|&(_, e)| self.mem[e] == 0) && !self.uarts.iter().any(Uart::busy) && !self.mssps.iter().any(Mssp::busy) && !self.adc.as_ref().is_some_and(Adc::busy);
         }
-        self.drive.next_after(self.cycles).is_none() && self.cwg_sleep_deadline() == u64::MAX && !self.analog.iter().any(|e| e.0 > self.cycles) && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
+        self.next_spi_client().is_none() && self.drive.next_after(self.cycles).is_none() && self.cwg_sleep_deadline() == u64::MAX && !self.analog.iter().any(|e| e.0 > self.cycles) && !self.pin_history.iter().any(|h| h.back().is_some_and(|e| e.0 > self.cycles))
     }
 
     /// Fosc and Fosc/4 are stopped: asleep, and not in Idle.
@@ -4145,7 +4179,8 @@ impl Pic16 {
                     let nvm = self.nvm.as_ref().and_then(Nvm16::deadline).unwrap_or(u64::MAX);
                     let pins = self.pin_history.iter().filter_map(|h| h.back().map(|e| e.0)).filter(|&t| t > self.cycles).min().unwrap_or(u64::MAX);
                     let analog = self.analog.get(self.analog.partition_point(|e| e.0 <= self.cycles)).map_or(u64::MAX, |e| e.0);
-                    let d = wdt.min(next).min(nvm).min(pins).min(analog).min(self.cwg_sleep_deadline());
+                    let spi = self.next_spi_client().unwrap_or(u64::MAX);
+                    let d = wdt.min(next).min(nvm).min(pins).min(analog).min(spi).min(self.cwg_sleep_deadline());
                     if d != u64::MAX {
                         adv = d.saturating_sub(self.cycles).max(1);
                     }
@@ -4162,6 +4197,7 @@ impl Pic16 {
                     self.publish_pins();
                 }
                 self.sync_nvm(); // the EEPROM write has its own timer `[A117]`
+                self.sync_spi_clients(); // clocked from outside (DS40002343F 31.2.6)
                 let mut ev = Vec::new();
                 for u in &mut self.uarts {
                     u.rx(&mut self.mem, self.cycles, &mut ev); // the stimulus goes on; the receiver is off

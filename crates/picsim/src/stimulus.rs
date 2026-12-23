@@ -30,7 +30,7 @@
 //! data = [0x12, 0x34]
 //! fill = 0xFF         # default 0xFF
 //!
-//! [[i2c_host]]       # an external host on the bus of MSSP `port` (Q10, K22, PIC16: byte level there, no pin waveforms), talking to the MSSP in I2C client mode (SSPM = 0110 / 1110)
+//! [[i2c_host]]       # an external host on the bus of MSSP or Q41 I2C module `port` (PIC16 and Q41: byte level, no pin waveforms), talking to the module in I2C client mode (SSPM = 0110 / 1110)
 //! port = 1            # MSSP number, default 1
 //! at = 0              # the script starts at this instruction cycle at the earliest, once SSPEN is set
 //! period = 40         # SCL period in instruction cycles, default 40
@@ -40,6 +40,12 @@
 //! port = 1            # SPI number, default 1
 //! data = [0x12, 0x34] # bytes the client sends back, in order
 //! fill = 0            # sent after `data` is used up, default 0
+//!
+//! [[spi_host]]       # an external host that clocks the MSSP `port` in SPI client mode (SSPM = 0100 / 0101)
+//! port = 1            # MSSP number, default 1
+//! at = 0              # the script starts at this instruction cycle at the earliest, once SSPEN is set
+//! period = 40         # SCK period in instruction cycles, default 40, at least 4
+//! ops = ["select", "x 0x12", "wait 100", "x 0", "release"]   # SS low / high; "x b" exchanges a byte, "x b n" only its first n bits; "wait n" cycles
 //!
 //! [clb]              # the CLB netlist of a PIC16F131xx / PIC16F132xx (see docs/MANUAL.md "CLB netlist")
 //! divider = 8         # BLE_clk = CLBCLK / divider
@@ -106,6 +112,8 @@ pub struct Stimulus {
     pub i2c: Vec<(u8, I2cClient)>,
     /// (MSSP number, external host driving the client mode)
     pub i2c_host: Vec<(u8, crate::periph::I2cHost)>,
+    /// (MSSP number, external host driving the SPI client mode)
+    pub spi_host: Vec<(u8, crate::periph::SpiHost)>,
     /// (channel, from cycle, code)
     pub adc: Vec<(u8, u64, u16)>,
     /// (port letter, pin, from cycle, volts)
@@ -122,6 +130,36 @@ pub struct Stimulus {
     pub fosc_given: bool,
     /// The CLB netlist (`[clb]`, PIC16F131xx and PIC16F132xx).
     pub clb: Option<crate::periph::clb::Cfg>,
+}
+
+/// One `[[spi_host]]` entry.
+fn spi_host(t: &toml::Table) -> Result<(u8, crate::periph::SpiHost), String> {
+    use crate::periph::SpiOp;
+    if let Some(k) = t.keys().find(|k| !["port", "at", "period", "ops"].contains(&k.as_str())) {
+        return Err(format!("spi_host: unknown key {k}"));
+    }
+    let num = |key: &str, default: u64| t.get(key).map_or(Ok(default), |x| x.as_integer().and_then(|i| u64::try_from(i).ok()).ok_or(format!("spi_host.{key} must be a non-negative integer")));
+    let port = u8::try_from(num("port", 1)?).map_err(|_| "bad spi_host.port".to_string())?;
+    let period = num("period", 40)?;
+    if period < 4 {
+        return Err("spi_host.period must be at least 4 cycles".into()); // SCK high and low at least TCY + 20 ns (SP71, SP72)
+    }
+    let int = |s: &str| match s.strip_prefix("0x") { Some(h) => u64::from_str_radix(h, 16).ok(), None => s.parse().ok() };
+    let mut ops = std::collections::VecDeque::new();
+    for o in t.get("ops").and_then(|x| x.as_array()).ok_or("spi_host needs ops = [...]")? {
+        let o = o.as_str().ok_or("spi_host.ops entries are strings")?;
+        let words: Vec<&str> = o.split_whitespace().collect();
+        let args: Option<Vec<u64>> = words.iter().skip(1).map(|w| int(w)).collect();
+        ops.push_back(match (words.first().copied(), args.as_deref()) {
+            (Some("select"), Some([])) => SpiOp::Select,
+            (Some("release"), Some([])) => SpiOp::Release,
+            (Some("wait"), Some(&[n])) => SpiOp::Wait(n),
+            (Some("x"), Some(&[b])) if b < 256 => SpiOp::Bits(b as u8, 8),
+            (Some("x"), Some(&[b, n])) if b < 256 && (1..=8).contains(&n) => SpiOp::Bits(b as u8, n as u8),
+            _ => return Err(format!("spi_host: bad op {o:?} (select, release, x <byte>, x <byte> <1..8 bits>, wait <cycles>)")),
+        });
+    }
+    Ok((port, crate::periph::SpiHost { ops, period, at: num("at", 0)? }))
 }
 
 /// How a stimulus file's clock becomes instruction cycles: Fosc clocks per cycle and the largest `fosc_mhz` accepted;
@@ -428,6 +466,13 @@ impl Stimulus {
                 }
                 continue;
             }
+            if k == "spi_host" {
+                for e in v.as_array().ok_or("spi_host must be [[spi_host]] entries")? {
+                    let t = e.as_table().ok_or("spi_host entry must be a table")?;
+                    st.spi_host.push(spi_host(t)?);
+                }
+                continue;
+            }
             if k == "analog" {
                 for e in v.as_array().ok_or("analog must be [[analog]] entries")? {
                     let t = e.as_table().ok_or("analog entry must be a table")?;
@@ -525,6 +570,13 @@ impl Stimulus {
                 ));
             }
         }
+        // A module has one script: a second one would silently replace the first.
+        for (what, mut ports) in [("i2c_host", st.i2c_host.iter().map(|x| x.0).collect::<Vec<_>>()), ("spi_host", st.spi_host.iter().map(|x| x.0).collect())] {
+            ports.sort_unstable();
+            if let Some(p) = ports.windows(2).find(|p| p[0] == p[1]) {
+                return Err(format!("two [[{what}]] entries for port {}: put all operations into one", p[0]));
+            }
+        }
         st.pins.splice(0..0, bounce.into_iter().map(|(l, at, m, v)| (l, at, u16::from(m), u16::from(v))));
         Ok(st)
     }
@@ -536,6 +588,7 @@ impl Stimulus {
             ("[[spi]]", !self.spi.is_empty()),
             ("[[i2c]]", !self.i2c.is_empty()),
             ("[[i2c_host]]", !self.i2c_host.is_empty()),
+            ("[[spi_host]]", !self.spi_host.is_empty()),
             ("[[analog]]", !self.analog.is_empty()),
             ("[[mclr]]", !self.mclr.is_empty()),
             ("[[clock]]", !self.clocks.is_empty()),
@@ -596,7 +649,7 @@ impl Stimulus {
             }
         }
         // nothing is attached unless everything can be
-        let buses = self.i2c_host.iter().map(|x| x.0).chain(self.i2c.iter().map(|x| x.0)).chain(self.spi.iter().map(|x| x.0));
+        let buses = self.i2c_host.iter().map(|x| x.0).chain(self.i2c.iter().map(|x| x.0)).chain(self.spi.iter().map(|x| x.0)).chain(self.spi_host.iter().map(|x| x.0));
         if let Some(port) = buses.into_iter().find(|&port| !cpu.has_mssp(port)) { return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name)); }
         if let Some((port, _)) = self.uart_devices.iter().find(|(port, _)| !cpu.has_uart(*port)) { return Err(format!("{}: no UART{port}", dev.device.name)); }
         let pins = cpu.pins();
@@ -648,6 +701,7 @@ impl Stimulus {
         for (port, h) in self.i2c_host {
             if !cpu.i2c_host(port, h) { return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name)); }
         }
+        for (port, h) in self.spi_host { cpu.spi_host(port, h); }
         for (port, c) in self.i2c { cpu.i2c_client(port, c); }
         for (port, c) in self.spi { cpu.spi_client(port, c); }
         for (port, rule) in self.uart_devices { cpu.uart_reply(port, rule); }
@@ -682,6 +736,11 @@ impl Stimulus {
         for (port, c) in self.i2c {
             if !p.i2c_client(port, c) {
                 return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name));
+            }
+        }
+        for (port, h) in self.spi_host {
+            if !p.spi_host(port, h) {
+                return Err(format!("{}: no MSSP{port} in the simulator for [[spi_host]]", dev.device.name));
             }
         }
         for (port, h) in self.i2c_host {

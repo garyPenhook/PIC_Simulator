@@ -1,5 +1,5 @@
-//! MSSP of the PIC18-Q10 (DS40002043F ch.28 p.440-501), SPI host and I2C host modes. Slave modes, the firmware controlled
-//! I2C host (SSPM = 1011) and bus collisions (multi-master) are not modelled and log a note. The outside world is given by
+//! MSSP of the PIC18-Q10 (DS40002043F ch.28 p.440-501): SPI host, I2C host and I2C client modes; the SPI client modes are in `mssp/client_spi.rs`.
+//! The firmware controlled I2C host (SSPM = 1011) and bus collisions (multi-master) are not modelled (a note for the mode). The outside world is given by
 //! the stimulus file: a byte-level SPI client (`[[spi]]`, answers every exchanged byte with the next byte of its list, then
 //! `fill`) and I2C clients on the bus (`[[i2c]]`, by 7-bit address). The bytes and conditions the host puts on the bus are
 //! logged. The bus has pull-ups and no other host: an address nobody owns is not acknowledged and a read from nobody gives FFh.
@@ -96,6 +96,10 @@ pub const CON3: u8 = 5;
 pub const HOOKS: u8 = 6;
 
 pub use super::spi::SpiClient;
+
+mod client_spi;
+use client_spi::ClientSpi;
+pub use client_spi::{SpiHost, SpiOp};
 
 /// SSPM of an I2C client mode (7-bit 0110 / 1110, 10-bit 0111 / 1111).
 fn client_mode(mode: u8) -> bool { matches!(mode, 6 | 7 | 14 | 15) }
@@ -270,13 +274,16 @@ pub struct Mssp {
     held: Option<u64>,
     /// Port index and bit mask of the SDA pin, for an outside device holding it low (set by the owner before `sync`).
     pub sda_pin: Option<(usize, u8)>,
+    /// The SPI client modes.
+    sc: ClientSpi,
 }
 
 impl Mssp {
     pub fn enabled(&self, m: &[u8]) -> bool { self.en(m) }
     /// I2C host or client mode: the module owns SCL / SDA as open-drain pins.
     pub fn i2c_pins(&self, m: &[u8]) -> bool { self.en(m) && i2c_mode(m[self.con1] & 15) }
-    pub fn freeze_pins(&mut self, now: u64) { self.pin_paused = Some(4 * now); }
+    /// Sleep: a waveform the module's own clock makes stops. (An SPI client goes on with the clock of its host.)
+    pub fn freeze_pins(&mut self, now: u64) { if !self.sc.armed() { self.pin_paused = Some(4 * now); } }
     pub fn pin_level(&self, tick: u64) -> (bool, bool) {
         let tick = self.pin_paused.map_or(tick, |t| tick.min(t));
         self.wire.iter().rev().find(|e| e.0 <= tick).map_or((false, false), |e| (e.1, e.2))
@@ -316,7 +323,7 @@ impl Mssp {
 
     /// Something is under way that `sync` must follow cycle by cycle (`Periph::tick` does not skip a sync meanwhile).
     pub fn busy(&self) -> bool {
-        !self.steps.is_empty() || self.hdue.is_some()
+        !self.steps.is_empty() || self.hdue.is_some() || self.sc.due().is_some()
     }
 
     pub fn find(dev: &Device, n: u8) -> Option<(Mssp, [usize; 6])> {
@@ -337,7 +344,7 @@ impl Mssp {
             sel: None,
             read_idx: None,
             msk: addr(dev, &format!("SSP{n}MSK")),
-            host: None, ph: Ph::Next, hdue: None, hblock: false, harmed: false, cl_sel: None, ten_low: false, prior: false, ten_ev: None, held: None, sda_pin: None,
+            host: None, ph: Ph::Next, hdue: None, hblock: false, harmed: false, cl_sel: None, ten_low: false, prior: false, ten_ev: None, held: None, sda_pin: None, sc: ClientSpi::default(),
         };
         let regs = [s.buf, s.stat, s.con1, s.con2, s.add, s.con3];
         Some((s, regs))
@@ -355,6 +362,7 @@ impl Mssp {
         self.sel = None;
         self.read_idx = None;
         self.host_stop();
+        self.sc.stop();
     }
 
     /// The module no longer listens: the host operation in flight is gone, the rest of the script waits.
@@ -369,8 +377,10 @@ impl Mssp {
     }
 
     /// The part slept for `d` cycles with the module's clock stopped: everything in flight is `d` cycles later.
+    /// An SPI client runs from the clock of its host, which did not stop.
     pub fn shift(&mut self, d: u64) {
         self.pin_paused = None;
+        if self.sc.armed() { return; }
         for e in &mut self.wire { e.0 += 4 * d; }
         for t in &mut self.samples { *t += d; }
         if let Some(t) = &mut self.hdue { *t += d; }
@@ -440,8 +450,12 @@ impl Mssp {
             }
             return;
         }
+        if client_spi::mode(mode) {
+            self.spi_client_sync(m, now, ev, spi_log, notes);
+            return;
+        }
         if !matches!(mode, 0..=3 | 8 | 10) {
-            notes.insert(format!("MSSP{} mode SSPM = {mode:04b} (firmware controlled host, SPI client) is not modelled", self.num));
+            notes.insert(format!("MSSP{} mode SSPM = {mode:04b} (firmware controlled I2C host or reserved) is not modelled", self.num));
             return;
         }
         while let Some(&(t, st)) = self.steps.front() {
@@ -824,6 +838,7 @@ impl Mssp {
                         let steps = [(t(16), Step::TxBf), (t(17), Step::TxAck(v)), (t(18), Step::TxDone)];
                         self.steps.extend(steps);
                     }
+                    4 | 5 => self.spi_client_write(m, v, now),
                     6 | 7 | 14 | 15 => {
                         if self.cl_sel == Some(true) {
                             if m[self.stat] & 1 != 0 {
@@ -852,10 +867,12 @@ impl Mssp {
                     self.sel = None;
                     self.read_idx = None;
                     self.host_stop();
+                    self.sc.stop();
                 }
                 if old & 0x10 == 0 && v & 0x10 != 0 { self.host_resume(now); }
                 if v & 0x20 != 0 && client_mode(v & 15) { self.host_arm(now); }
                 if v & 0x20 != 0 && self.wire.is_empty() { self.wire_at(now * 4, i2c_mode(v & 15) || v & 0x10 != 0, i2c_mode(v & 15)); }
+                if self.spi_client_on(m) { self.spi_client_arm(m, now); }
             }
             CON2 => {
                 if !(en && m[self.con1] & 15 == 8) {

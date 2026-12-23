@@ -279,8 +279,9 @@ fn fvr_ready_follows_enable() {
 
 #[test]
 fn adc_without_a_model_rejects_the_stimulus() {
-    // PIC16F18056/76: DS40002325C is not in the document set, so there is no ADC model
-    let dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/16F18056.toml")).unwrap();
+    // every PIC16 part has a model, so take the ADC's result register away
+    let mut dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/16F18056.toml")).unwrap();
+    dev.sfr.retain(|s| s.name != "ADRESH");
     let mut m = Machine16::new(dev).unwrap();
     assert!(m.load_stimulus("[[adc]]\nchannel = 0\nvalue = 1\n").is_err());
     let dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/16F17146.toml")).unwrap();
@@ -321,11 +322,35 @@ fn pic16f131xx_and_132xx_are_10_bit_converters_without_differential_mode() {
 }
 
 #[test]
-fn a_part_without_a_sourced_adc_says_so() {
-    let mut m = machine_of("16F18056", &[NOP], &[], "");
-    m.cpu.step();
-    assert!(m.cpu.notes.iter().any(|n| n.contains("ADC of this part is not modelled")), "{:?}", m.cpu.notes);
-    assert!(!m.cpu.has_adc());
+fn every_pic16_part_has_an_adc_model() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices");
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        let Some(part) = name.strip_suffix(".toml").filter(|p| p.starts_with("16") && !p.ends_with(".expect")) else { continue };
+        let m = machine_of(part, &[NOP], &[], "");
+        assert!(m.cpu.has_adc() && !m.cpu.notes.iter().any(|n| n.contains("ADC of this part")), "{part}: {:?}", m.cpu.notes);
+        n += 1;
+    }
+    assert!(n > 50, "{n}");
+}
+
+/// PIC16F18056/76: 10 bits, 14 TAD + 2 TCY (DS40002325C Figure 31-3 and AD21 p.571).
+#[test]
+fn pic16f180x6_conversion_time_and_formats() {
+    for part in ["16F18056", "16F18076"] {
+        for (fm, want) in [(0x84u16, 0x2A5u16), (0x80, 0x2A5 << 6)] {
+            let p = convert(&[(A_PCH, 9), (A_CLK, 3), (A_ACQL, 40)], fm);
+            let mut m = machine_of(part, &p, &[], "[[adc]]\nchannel = 9\nvalue = 0x2A5\n");
+            let t0 = until_go(&mut m);
+            while go(&m) {
+                m.cpu.step();
+            }
+            // 40 Fosc of acquisition, 14 TAD of 8 Fosc, 2 cycles
+            assert_eq!(m.cpu.cycles - t0, 10 + 28 + 2, "{part}");
+            assert_eq!(res(&m), want, "{part}");
+        }
+    }
 }
 
 // ---- the simple 10-bit ADC: PIC16F152xx (DS40002195E ch.27) and PIC16F183xx (DS40001839E ch.22) ----

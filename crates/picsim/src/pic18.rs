@@ -1230,7 +1230,7 @@ impl Pic18 {
         }
         // With an interrupt enabled, look at the next thing that can set a flag rather than at every cycle: an edge of the
         // oscillator of a timer that counts in Sleep (LFINTOSC, SOSC `[A102]`), the watchdog, an analog level, a scheduled
-        // pin change or the end of an EEPROM write; pin and MCLR changes are added below. Nothing else runs without Fosc
+        // pin change or the end of an EEPROM write; clock edges of an SPI client's host, pin and MCLR changes are added below. Nothing else runs without Fosc
         // (`Periph::sync_asleep`). With none to come, only a write from outside (a debugger) can set a flag, which happens
         // between steps: time moves on by `IDLE_SLEEP_STEP` cycles a step.
         // In Idle (IDLEN = 1) the peripherals keep Fosc: see the jump to `next_due_idle` below.
@@ -1243,6 +1243,9 @@ impl Pic18 {
         // watchdog) rather than stepping each cycle; a transfer under way is followed cycle by cycle (`next_due`).
         if irq_on && !self.p.fosc_stopped() && !self.dma.as_ref().is_some_and(|d| d.enabled()) && !self.p.scanner_active(&self.m) {
             next = self.p.next_due_idle(&self.m, start).clamp(next, start + IDLE_SLEEP_STEP);
+        }
+        if let Some(t) = self.p.next_spi_client() {
+            next = next.min(t.max(start + 1)); // each clock edge at its own cycle, for SDO on its pin
         }
         if let Some(&(at, _)) = self.mclr_ev.get(self.mclr_next) {
             next = next.min(at.max(start + 1));

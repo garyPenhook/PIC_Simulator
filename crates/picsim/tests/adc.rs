@@ -192,3 +192,21 @@ fn q41_go_is_not_set_by_the_instruction_that_turns_the_adc_on() {
     m.cpu.write(con, 0x85); // ON already set
     assert_eq!(m.cpu.read(con) & 1, 1);
 }
+
+#[test]
+fn every_pic18_part_has_an_adc_model() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices");
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !name.starts_with("18") || name.ends_with(".expect.toml") {
+            continue;
+        }
+        let mut m = picsim::Machine::new(devdesc::Device::load(&path).unwrap()).unwrap();
+        assert!(m.load_stimulus("[[adc]]\nchannel = 0\nvalue = 1\n").is_ok(), "{name}");
+        assert!(!m.cpu.p.notes.iter().any(|n| n.contains("ADC of this part")), "{name}");
+        n += 1;
+    }
+    assert!(n > 20, "{n}");
+}

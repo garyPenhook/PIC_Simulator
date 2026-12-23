@@ -61,7 +61,7 @@ use nvmq::NvmQ;
 use quart::QUart;
 use uart::Uart;
 use spi::Spi;
-pub use mssp::{HostOp, I2cClient, I2cEv, I2cHost};
+pub use mssp::{HostOp, I2cClient, I2cEv, I2cHost, SpiHost, SpiOp};
 pub use spi::SpiClient;
 
 /// Why the part resets without a power-on (DS40002043F Table 9-3 p.89-90).
@@ -279,8 +279,10 @@ fn t2_dec(k: u8) -> Option<(usize, u8)> {
     }
 }
 
-/// ADCON0 of the ADCC (basic mode).
+/// ADCON0 of the ADC, and ADCON2 and ADSTAT of an ADCC.
 const ADC0: u8 = 14;
+const ADC2: u8 = 77;
+const ADC_STAT: u8 = 78;
 /// EUSART n (0-based) uses hook codes UART0 + 5n + {TXREG 0, TXSTA 1, BAUDCON 2, RCREG 3, RCSTA 4}.
 /// FVRCON: FVRRDY (read only) follows FVREN. `[A15]` at once; the data sheet gives only a typical start-up time of
 /// 25 us (FVR04, DS40002043F p.707) and the models do not know Fosc. A note is added when it is first enabled.
@@ -589,6 +591,8 @@ pub struct Periph {
     mssps: Vec<Mssp>,
     i2cqs: Vec<I2cQ>,
     adc: Option<adc::Adc>,
+    /// Cycles of the special event triggers of CCP5 (K22) that the ADC has not seen yet.
+    adc_go: Vec<u64>,
     nvm: Option<Nvm>,
     nvmq: Option<NvmQ>,
     /// Cycles the CPU is stalled by a program flash operation; the core takes them after the write (`take_stall`).
@@ -700,7 +704,10 @@ impl Clone for SyncBufs {
     }
 }
 
-/// A change of a PPS output source at `tick` (Fosc ticks): `act` 0 clears, 1 sets, 2 toggles; `flag` is set with it.
+/// `Sched::act` of an event that sets its flag and leaves the output source alone.
+const FLAG_ONLY: u8 = 3;
+
+/// A change of a PPS output source at `tick` (Fosc ticks): `act` 0 clears, 1 sets, 2 toggles, `FLAG_ONLY` none of these; `flag` is set with it.
 /// `pwm` marks edges that stop when Timer2 is switched off.
 #[derive(Clone)]
 struct Sched {
@@ -737,8 +744,9 @@ impl Periph {
     }
 
     /// Data memory address of the holding registers / buffer RAM that `TBLWT` writes, when the part has them.
-    /// The fixed CCP output pins of the PIC18(L)F2x/4xK22, by the CONFIG3H CCP2MX and CCP3MX settings (1 = the default pin):
-    /// replaces the fixed entries of the pin-output layer (DS40001412H Tables 2, 3 p.6-8, Register 24-4 p.348).
+    /// The fixed CCP pins of the PIC18(L)F2x/4xK22, by the CONFIG3H CCP2MX and CCP3MX settings (1 = the default pin):
+    /// replaces the fixed entries of the pin-output layer and sets the capture inputs (DS40001412H Tables 2, 3 p.6-8, 14-2 p.174,
+    /// Register 24-4 p.348).
     pub fn route_k22_ccp(&mut self, ccp2mx: bool, ccp3mx: bool) {
         let Some(big) = self.k22_ccp else { return };
         self.ppsout.retain(|o| o.0 < FIXED_PIN || matches!(o.0 - FIXED_PIN, 30 | 31));
@@ -750,7 +758,8 @@ impl Periph {
             (5, if big { b'E' } else { b'A' }, if big { 2 } else { 4 }),
         ];
         for (n, port, bit) in pins {
-            if let (Some(c), Some(pi)) = (self.ccps.iter().find(|c| c.n == n), self.ports.iter().position(|p| p.letter == port)) {
+            if let (Some(c), Some(pi)) = (self.ccps.iter_mut().find(|c| c.n == n), self.ports.iter().position(|p| p.letter == port)) {
+                c.pps = Some(FIXED_PIN + usize::from((port - b'A') << 3 | bit));
                 self.ppsout.push((FIXED_PIN + usize::from(c.sig), pi, bit));
             }
         }
@@ -787,7 +796,7 @@ impl Periph {
 
     /// Find the timers the part has and mark their registers as hooked in `m`.
     pub fn bind(dev: &Device, m: &mut DataMem) -> Periph {
-        let mut p = Periph { q41: addr(dev, "ADCPCON").is_some(), pwmqs: Vec::new(), pwm_en: addr(dev, "PWMEN"), pwm_load: addr(dev, "PWMLOAD"), clc_select: None, ports: Vec::new(), drive: Default::default(), t0: None, t1: Vec::new(), t2: Vec::new(), uarts: Vec::new(), uart_pins: Vec::new(), uart_scan: 0, pin_history: Vec::new(), quarts: Vec::new(), quart_pins: Vec::new(), spis: Vec::new(), mssps: Vec::new(), i2cqs: Vec::new(), adc: None, nvm: None, nvmq: None, stall: 0, fvr: None, tx: Log::new(), spi_tx: Log::new(), i2c_log: Log::new(), notes: BTreeSet::new(), ccps: Vec::new(), pwms: Vec::new(), cwg: None, cmps: Vec::new(), cmout: None, clcs: Vec::new(), clcin: Vec::new(), clcdata: None, in_clc: false, clc_scan: 0, crc: None, crcq: None, wdt: None, reset_req: None, sleeping: false, sleep_at: 0, fosc_off: false, wdt_wake: false, analog: Vec::new(), ccptmrs: ccp::TmrSel::Q10(None), k22_ccp: None, suppress_ioc_latch: false, ppsout: Vec::new(), pps_by_port: Vec::new(), sig_src: 0, i2c_pps: Vec::new(), i2c_fixed: Vec::new(), board: Board::default(), pullup: Vec::new(), forced: Vec::new(), sig: 0, sig_log: Vec::new(), sched: Vec::new(), pin_log: Log::new(), event: None, ioc: Ioc::default(), sb: SyncBufs::default(), due: 0, owed: None };
+        let mut p = Periph { q41: addr(dev, "ADCPCON").is_some(), pwmqs: Vec::new(), pwm_en: addr(dev, "PWMEN"), pwm_load: addr(dev, "PWMLOAD"), clc_select: None, ports: Vec::new(), drive: Default::default(), t0: None, t1: Vec::new(), t2: Vec::new(), uarts: Vec::new(), uart_pins: Vec::new(), uart_scan: 0, pin_history: Vec::new(), quarts: Vec::new(), quart_pins: Vec::new(), spis: Vec::new(), mssps: Vec::new(), i2cqs: Vec::new(), adc: None, adc_go: Vec::new(), nvm: None, nvmq: None, stall: 0, fvr: None, tx: Log::new(), spi_tx: Log::new(), i2c_log: Log::new(), notes: BTreeSet::new(), ccps: Vec::new(), pwms: Vec::new(), cwg: None, cmps: Vec::new(), cmout: None, clcs: Vec::new(), clcin: Vec::new(), clcdata: None, in_clc: false, clc_scan: 0, crc: None, crcq: None, wdt: None, reset_req: None, sleeping: false, sleep_at: 0, fosc_off: false, wdt_wake: false, analog: Vec::new(), ccptmrs: ccp::TmrSel::Q10(None), k22_ccp: None, suppress_ioc_latch: false, ppsout: Vec::new(), pps_by_port: Vec::new(), sig_src: 0, i2c_pps: Vec::new(), i2c_fixed: Vec::new(), board: Board::default(), pullup: Vec::new(), forced: Vec::new(), sig: 0, sig_log: Vec::new(), sched: Vec::new(), pin_log: Log::new(), event: None, ioc: Ioc::default(), sb: SyncBufs::default(), due: 0, owed: None };
         let mut hook = |a: usize, k: u8| m.special[a] = Special::Hook(k);
         if let (Some(l), Some(h), Some(c0), Some(c1), Some(flag)) =
             (addr(dev, "TMR0L"), addr(dev, "TMR0H"), addr(dev, "T0CON0"), addr(dev, "T0CON1"), Flag::find(dev, "TMR0IF"))
@@ -859,6 +868,10 @@ impl Periph {
         if let Some(a) = adc::Adc::find(dev) {
             // The Q10 (DS40002043F ch.33), the Q41 (DS40002214G ch.40) and the PIC16 ADCC parts are sourced.
             hook(a.con, ADC0);
+            if let Some((con2, stat)) = a.comp_regs() {
+                hook(con2, ADC2);
+                hook(stat, ADC_STAT);
+            }
             p.adc = Some(a);
         } else if addr(dev, "ADCON0").is_some() && addr(dev, "ADCLK").is_some() {
             p.notes.insert("the ADC of this part is not modelled; ADGO never clears".into());
@@ -1104,6 +1117,13 @@ impl Periph {
         regs.extend(p.ppsout.iter().map(|o| o.0));
         // the baud rate registers the EUSART model reads from the stored bytes (not unmodelled)
         regs.extend(p.uarts.iter().flat_map(|u| [u.brgl, u.brgh]));
+        // likewise the settings and results of the ADC
+        regs.extend(p.adc.iter().flat_map(adc::Adc::regs));
+        // those of the Q41 I2C modules
+        regs.extend(p.i2cqs.iter().flat_map(I2cQ::regs));
+        // and those of the CCPs
+        regs.extend(p.ccps.iter().flat_map(|c| [c.rl, c.rh].into_iter().chain(c.cap)));
+        regs.extend(match p.ccptmrs { ccp::TmrSel::Q10(a) => [a, None], ccp::TmrSel::K22(a, b) => [Some(a), Some(b)] }.into_iter().flatten());
         for a in regs.into_iter().filter(|&a| a < FIXED_PIN) {
             if m.special[a] == Special::None {
                 m.special[a] = Special::Sync;
@@ -1272,14 +1292,29 @@ impl Periph {
         }
     }
 
-    /// Set the external host that drives the I2C client mode of MSSP `num` (1-based). False when the part has no such MSSP.
+    /// Set the external host that drives the I2C client modes of MSSP or I2C module `num` (1-based). False when the part has neither.
     pub fn i2c_host(&mut self, num: u8, h: I2cHost) -> bool {
         if let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) {
             s.host = Some(h);
             true
+        } else if let Some(s) = self.i2cqs.iter_mut().find(|s| s.num == num) {
+            s.set_host(Some(h));
+            true
         } else {
             false
         }
+    }
+
+    /// Set the external host that drives the SPI client modes of MSSP `num` (1-based). False when the part has no such MSSP.
+    pub fn spi_host(&mut self, num: u8, h: SpiHost) -> bool {
+        let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) else { return false };
+        s.set_spi_host(Some(h));
+        true
+    }
+
+    /// The next clock edge an external SPI host gives a client, in Sleep too.
+    pub fn next_spi_client(&self) -> Option<u64> {
+        self.mssps.iter().filter_map(Mssp::spi_client_due).min()
     }
 
     /// Whether this part has a modelled UART or EUSART receiver.
@@ -1324,10 +1359,10 @@ impl Periph {
             let mut best: Option<(u64, usize)> = None;
             for (i, c) in self.ccps.iter().enumerate() {
                 let Some(reg) = c.pps else { continue };
-                if !c.en(m) || !(3..=7).contains(&c.mode(m)) || !self.t1.iter().any(|t| t.n == ccp::timer_of(self.ccptmrs, m, c.n, false)) {
+                if !c.capturing(m) || !self.t1.iter().any(|t| t.n == ccp::timer_of(self.ccptmrs, m, c.n, false)) {
                     continue;
                 }
-                if m.mem[c.cap] & 15 != 0 {
+                if c.cap.is_some_and(|a| m.mem[a] & 15 != 0) {
                     continue; // noted in `sync_with`
                 }
                 for at in self.pin_times(c.scan, now) {
@@ -1464,7 +1499,7 @@ impl Periph {
                 d = 1;
             }
             for c in &self.ccps {
-                if c.en(m) && !c.k22 && matches!(c.mode(m), 1 | 2 | 8 | 9 | 10 | 11) && ccp::timer_of(self.ccptmrs, m, c.n, false) == t.n {
+                if c.comparing(m) && ccp::timer_of(self.ccptmrs, m, c.n, false) == t.n {
                     let k = u64::from(c.ccpr(m).wrapping_sub(t.cnt));
                     d = d.min(if k == 0 { 65536 } else { k });
                 }
@@ -1617,8 +1652,9 @@ impl Periph {
         for w in self.pwms.iter().filter(|w| w.sig == code) {
             if new { m.mem[w.con] |= 0x20 } else { m.mem[w.con] &= !0x20 }
         }
+        let owned = self.ccps.iter().find(|c| c.sig == code).is_none_or(|c| c.owns_pin(m));
         for &(reg, pi, bit) in &self.ppsout {
-            if self.output_code(m, reg) == code && m.mem[self.ports[pi].tris] >> bit & 1 == 0 {
+            if owned && self.output_code(m, reg) == code && m.mem[self.ports[pi].tris] >> bit & 1 == 0 {
                 self.pin_log.push((tick, self.ports[pi].letter, bit, new));
             }
         }
@@ -1712,16 +1748,18 @@ impl Periph {
                 s.client = o.client;
             }
         }
-        for o in old.mssps {
+        for mut o in old.mssps {
             if let Some(s) = self.mssps.iter_mut().find(|s| s.num == o.num) {
+                s.move_spi_host(&mut o);
                 s.spi = o.spi;
                 s.byte_client = o.byte_client;
                 s.i2c = o.i2c;
                 s.host = o.host; // the script goes on with the operation after the one in flight
             }
         }
-        for o in old.i2cqs {
+        for mut o in old.i2cqs {
             if let Some(s) = self.i2cqs.iter_mut().find(|s| s.num == o.num) {
+                s.set_host(o.take_host()); // the script goes on with the operation after the one in flight
                 s.i2c = o.i2c;
             }
         }
@@ -1835,12 +1873,18 @@ impl Periph {
     }
 
     /// One look at the models that keep running in Sleep, up to cycle `now`: the watchdog, the comparators, the CLCs, the CWG
-    /// dead band and the data EEPROM. Everything clocked by Fosc or Fosc/4 has no clock (DS40002043F 7.4 p.71) and waits for `thaw`; Timer0 and
+    /// dead band, the data EEPROM and an SPI client, which its host clocks. Everything clocked by Fosc or Fosc/4 has no clock (DS40002043F 7.4 p.71) and waits for `thaw`; Timer0 and
     /// Timer1-type timers on a pin, LFINTOSC or SOSC count on (`sync_core` with `asleep`) `[A102]`.
     /// Characters the stimulus sends to a UART meanwhile are lost `[A94]`.
     fn sync_asleep(&mut self, m: &mut DataMem, now: u64) {
-        self.uart_scan = now;
         let mut ev: Vec<u64> = Vec::new();
+        if self.mssps.iter().any(|q| q.spi_client_on(&m.mem)) {
+            self.serial_edges(m, self.uart_scan, now); // SDO of an SPI client
+            for q in &mut self.mssps {
+                q.spi_client_sync(&mut m.mem, now, &mut ev, &mut self.spi_tx, &mut self.notes);
+            }
+        }
+        self.uart_scan = now;
         self.ioc_scan(m, now);
         self.clc_scan(m, now);
         self.cmp_scan(m, now);
@@ -2323,7 +2367,9 @@ impl Periph {
             }
             due.sort_by_key(|s| s.tick);
             for s in due {
-                self.set_sig(m, s.code, s.act, s.tick);
+                if s.act != FLAG_ONLY {
+                    self.set_sig(m, s.code, s.act, s.tick);
+                }
                 if let Some(f) = s.flag {
                     f.set(m);
                     ev.push(s.tick / 4);
@@ -2497,6 +2543,7 @@ impl Periph {
     /// Bring Timer1-type timer `ti` to `now` with its gate plan and clock edges; compare matches go to `hits`.
     #[allow(clippy::too_many_arguments)]
     fn t1_step(&mut self, m: &mut DataMem, ti: usize, now: u64, comps_all: &[(usize, u16, u8, u8)], p: &T1Prep, ev: &mut Vec<u64>, hits: &mut Vec<Sched>) {
+        let asleep = self.fosc_off;
         let t = &mut self.t1[ti];
         let tn = t.n;
         let comps = || comps_all.iter().filter(move |c| c.3 == tn).map(|&(i, r, mo, _)| (i, r, mo));
@@ -2573,9 +2620,12 @@ impl Periph {
                                     8 => 1,
                                     9 => 0,
                                     1 | 2 => 2,
-                                    _ => 3, // pulse modes: flag only [A63]
+                                    _ => FLAG_ONLY, // pulse modes [A63], K22 software interrupt and special event
                                 };
-                                if act == 3 {
+                                if act == FLAG_ONLY && self.ccps[i].k22 {
+                                    // Compare does not work properly in Sleep (DS40001412H 14.2.5 p.178) and the ADC has no clock there: no conversion
+                                    if mode == 11 && self.ccps[i].n == 5 && !asleep { self.adc_go.push(cyc); }
+                                } else if act == FLAG_ONLY {
                                     self.notes.insert("CCP compare pulse output (MODE 1010/1011) does not drive the pin".into());
                                 }
                                 hits.push(Sched { tick: 4 * cyc, code: self.ccps[i].sig, act, flag: Some(self.ccps[i].flag), pwm: false });
@@ -2612,7 +2662,7 @@ impl Periph {
             .ccps
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.en(m) && !c.k22 && matches!(c.mode(m), 1 | 2 | 8 | 9 | 10 | 11))
+            .filter(|(_, c)| c.comparing(m))
             .filter_map(|(i, c)| {
                 let n = ccp::timer_of(self.ccptmrs, m, c.n, false);
                 if self.t1.iter().any(|t| t.n == n) {
@@ -2625,9 +2675,20 @@ impl Periph {
         sb.comps = comps;
         // Capture from a source other than the CCPxPPS pin (CTS not 0) is not modelled, as on the PIC16 core.
         for c in &self.ccps {
-            let cap = m.mem[c.cap] & 15;
-            if cap != 0 && c.en(m) && (3..=7).contains(&c.mode(m)) {
+            if !c.capturing(m) && !(c.k22 && c.comparing(m)) {
+                continue;
+            }
+            let cap = c.cap.map_or(0, |a| m.mem[a] & 15);
+            if cap != 0 {
                 self.notes.insert(format!("CCP{} capture source CTS={cap} is not modelled (only the CCPxPPS pin); no capture", c.n));
+            }
+            let n = ccp::timer_of(self.ccptmrs, m, c.n, false);
+            match self.t1.iter().find(|t| t.n == n) {
+                None => { self.notes.insert(format!("CCP{} selects a capture/compare timer this part does not have (CCPTMRS); it is not modelled", c.n)); }
+                Some(t) if c.k22 && m.mem[t.con] >> 6 == 1 => { // [A187]
+                    self.notes.insert(format!("CCP{} capture and compare may not be used with Timer{n} clocked from FOSC (DS40001412H 14.1.2, 14.2.2)", c.n));
+                }
+                _ => {}
             }
         }
         // Timer2-type period matches (timer number, cycle, PR, prescaler shift) go to `sb.periods`.
@@ -2840,10 +2901,20 @@ impl Periph {
         self.t1_late(m, now, false, late, sb);
         let ev = &mut sb.ev;
         self.sig_prune_to(4 * self.t1.iter().map(|t| t.last).min().unwrap_or(now));
-        if let Some(a) = &mut self.adc
-            && a.sync(&mut m.mem, now, ev)
-        {
-            a.flag.set(m);
+        if let Some(a) = &mut self.adc {
+            for at in self.adc_go.drain(..) {
+                // the special event trigger of CCP5 (K22): GO is set by hardware while the ADC is on
+                if a.sync(&mut m.mem, at, ev).0 { a.flag.set(m); }
+                let con = m.mem[a.con];
+                if con & 1 != 0 { a.write_con(&mut m.mem, con | 2, at, &mut self.notes); }
+            }
+            let (done, threshold) = a.sync(&mut m.mem, now, ev);
+            if done {
+                a.flag.set(m);
+            }
+            if let Some(k) = a.comp.as_ref().filter(|_| threshold) {
+                k.tflag.set(m);
+            }
         }
         for u in &mut self.uarts {
             u.sync(&mut m.mem, now, ev, &mut self.tx, &mut self.notes);
@@ -3037,7 +3108,7 @@ impl Periph {
             }
             I2CQ0..I2CQ_END => {
                 let i = usize::from(k - I2CQ0) / usize::from(i2cq::HOOKS);
-                self.i2cqs[i].write((k - I2CQ0) % i2cq::HOOKS, v, now, m, &mut self.i2c_log);
+                self.i2cqs[i].write((k - I2CQ0) % i2cq::HOOKS, v, now, m, &mut self.i2c_log, &mut self.notes);
             }
             QUART0..QUART_END => {
                 let i = usize::from(k - QUART0) / usize::from(quart::HOOKS);
@@ -3082,6 +3153,11 @@ impl Periph {
             ADC0 => {
                 let a = self.adc.as_mut().unwrap();
                 a.write_con(&mut m.mem, v, now, &mut self.notes);
+            }
+            ADC2 | ADC_STAT => {
+                let a = self.adc.as_mut().unwrap();
+                let (con2, stat) = a.comp_regs().unwrap();
+                a.write_comp(&mut m.mem, if k == ADC2 { con2 } else { stat }, v);
             }
             T0L => {
                 let t = self.t0.as_mut().unwrap();
@@ -3151,12 +3227,16 @@ impl Periph {
             CCP0..=225 | CCPK0..=CCPK_END => {
                 let i = if k >= CCP0 { usize::from(k - CCP0) / usize::from(ccp::HOOKS) } else { 2 + usize::from(k - CCPK0) };
                 let (con, sig, k22) = (self.ccps[i].con, self.ccps[i].sig, self.ccps[i].k22);
+                // the K22's pin goes from the port to the module and back
+                let pin = if k22 { self.ppsout.iter().find(|o| o.0 == FIXED_PIN + usize::from(sig)).map(|o| (o.1, o.2)) } else { None };
+                let level = |s: &Self, m: &DataMem| pin.map(|(pi, bit)| { let (driven, v) = s.port_physical(pi, m, now); (driven >> bit & 1 != 0, v >> bit & 1 != 0) });
+                let (before, logged) = (level(self, m), self.pin_log.total());
                 let old = m.mem[con];
                 // Q10: OUT (bit 5) is read only. K22: bit 5 is DCxB1 and there is no EN, CCPxM = 0 is off (ccp.rs).
                 m.mem[con] = if k22 { v } else { v & 0xDF | old & 0x20 };
-                self.ccps[i].edges = 0;
-                if k22 && v & 15 != 0 && v & 12 != 12 {
-                    self.notes.insert(format!("CCP{} capture and compare (CCP{}M = {:04b}) are not modelled on this part; only PWM is", self.ccps[i].n, self.ccps[i].n, v & 15));
+                if !(k22 && self.ccps[i].capturing(m)) { self.ccps[i].edges = 0; }
+                if k22 && matches!(v & 15, 1 | 3) {
+                    self.notes.insert(format!("CCP{0} mode CCP{0}M = {1:04b} is reserved; the module does nothing", self.ccps[i].n, v & 15));
                 }
                 if k22 && v & 0xC0 != 0 && v & 12 == 12 && self.ccps[i].ecc {
                     self.notes.insert(format!("CCP{} half- or full-bridge PWM (P{}M = {}) is not modelled: only P{}A is driven", self.ccps[i].n, self.ccps[i].n, v >> 6, self.ccps[i].n));
@@ -3167,6 +3247,12 @@ impl Periph {
                     self.set_sig(m, sig, 0, 4 * now);
                 } else if (v ^ old) & 15 != 0 {
                     self.sched.retain(|s| s.code != sig);
+                    if k22 && matches!(v & 15, 8 | 9) { self.set_sig(m, sig, v & 1, 4 * now); } // [A186]
+                }
+                if let (Some((_, old)), Some((true, new)), Some((pi, bit))) = (before, level(self, m), pin)
+                    && old != new && self.pin_log.total() == logged
+                {
+                    self.pin_log.push((4 * now, self.ports[pi].letter, bit, new));
                 }
             }
             CWG0..=CWG_END => self.cwg_write(k, v, now, m),
@@ -3227,9 +3313,12 @@ impl Periph {
             analog: p.ansel.map_or(0, |a| m.mem[a]), implemented: m.implemented[p.port], codes: [0; 8], uart: [0; 2], quart: [0; 5], inverted: 0 };
         for &(reg, bit) in &self.pps_by_port[i] {
             let code = self.output_code(m, reg);
+            if reg >= FIXED_PIN && self.ccps.iter().any(|c| c.sig == code && !c.owns_pin(m)) { continue; }
             if self.sig_src >> code & 1 != 0 || ((1..=4).contains(&code) && self.cwg.as_ref().is_some_and(|c| c.hiz >> (code - 1) & 1 == 0)) { state.codes[usize::from(bit)] = code; }
             for q in &self.mssps {
                 if q.enabled(&m.mem) && (code == 0x0F + 2 * (q.num - 1) || code == 0x10 + 2 * (q.num - 1)) {
+                    if q.spi_client_on(&m.mem) && code & 1 != 0 { continue; } // SCK is an input
+                    if q.sdo_floats(&m.mem) { state.output &= !(1 << bit); }
                     if q.i2c_pins(&m.mem) {
                         let selected = self.i2c_pps.iter().find(|pp| pp.num == q.num).map(|pp| m.mem[if code == pp.scl_code { pp.scl_in } else { pp.sda_in }]);
                         let pin = ((p.letter - b'A') << 3) | bit;
@@ -3263,7 +3352,8 @@ impl Periph {
             let i2c = q.i2c_pins(&m.mem);
             let data = if i2c { sda } else if num == 1 { (b'C', 5) } else if scl.0 == b'D' { (b'D', 4) } else { (b'B', 3) };
             for (pin, code) in [(scl, 0x0F + 2 * (num - 1)), (data, 0x10 + 2 * (num - 1))] {
-                if pin.0 != p.letter { continue; }
+                if pin.0 != p.letter || q.spi_client_on(&m.mem) && code & 1 != 0 { continue; }
+                if q.sdo_floats(&m.mem) { state.output &= !(1 << pin.1); }
                 state.codes[usize::from(pin.1)] = code;
                 if i2c && m.mem[p.tris] & (1 << pin.1) != 0 { state.output |= 1 << pin.1; state.od |= 1 << pin.1; }
             }

@@ -24,11 +24,21 @@
 //! * `[A63]` Pulse output compare modes (MODE 1010, 1011) only set the flag and clear TMR1; the pulse width is not
 //!   documented, so the pin is not driven.
 
-//! PIC18(L)F2x/4xK22 CCP1..CCP5 in PWM mode (DS40001412H ch.14 p.173-203; `Ccp::find_k22`):
+//! PIC18(L)F2x/4xK22 CCP1..CCP5 (DS40001412H ch.14 p.173-203; `Ccp::find_k22`):
 //! * CCPxCON = PxM<1:0> (7:6, ECCP only) | DCxB<1:0> (5:4, the duty's two LSbs) | CCPxM<3:0>; there is no EN bit, CCPxM = 0000 turns
 //!   the module off, 11xx is PWM (Registers 14-1, 14-2 p.198-200). The duty is CCPRxL:DCxB (Equation 14-2 p.181), latched at the
 //!   period match like the Q10's. On the ECCP modules CCP1..CCP3 CCPxM = 1110/1111 makes PxA active low; PxM other than 00 (half-
-//!   and full-bridge) is not modelled (a note), nor capture and compare.
+//!   and full-bridge) is not modelled (a note).
+//! * Capture and compare (14.1, 14.2 p.174-178) are the same on all five and use the codes of the Q10, except that 0001 and 0011 are
+//!   reserved (here: off, with a note), 1010 only sets CCPxIF, and 1011, the special event trigger, resets the timer on its next
+//!   clock without TMRxIF, leaves the pin alone and on CCP5 sets GO/DONE when ADON = 1. The capture prescaler is cleared when the
+//!   module leaves capture mode, not by a change between capture modes (14.1.4). The match is seen as in `[A61]`, which MDB does too.
+//! * The pin is the port's (LATx) unless the module drives it: in PWM and in the compare modes 0010, 1000 and 1001 (14.2.3 and
+//!   Registers 14-1, 14-2). `[A185]` an edge the program makes on the CCPx pin is captured (14.1.1 note).
+//! * `[A186]` Selecting 1001 (clear on match) sets the output latch and 1000 (set on match) clears it, as MDB does; the data sheet only
+//!   says that CCPxCON = 0 clears it. MDB keeps the latch over CCPxCON = 0 and makes a short pulse in the toggle mode; the model
+//!   follows the data sheet in both.
+//! * `[A187]` A timer clocked from FOSC may not be used for capture and compare (14.1.2, 14.2.2 notes): a note, the model still counts.
 //! * Timer: CCPTMRS0 C1TSEL (1:0), C2TSEL (4:3), C3TSEL (7:6), CCPTMRS1 C4TSEL (1:0), C5TSEL (3:2): 00 = Timer1 / Timer2 (PWM),
 //!   01 = Timer3 / Timer4, 10 = Timer5 / Timer6, 11 reserved (Registers 14-3, 14-4 p.201).
 //! * Pins are fixed (Tables 2, 3 p.6-8): CCP1 RC2; CCP2 RC1 or RB3 by Config CCP2MX; CCP3 RB5 or (28 pins) RC6 / (40/44 pins) RE0 by
@@ -46,9 +56,11 @@ pub struct Ccp {
     pub n: u8,
     md: Option<(usize, u8)>,
     pub con: usize,
-    pub cap: usize,
+    /// CCPxCAP, the capture source; the K22 has none (its pin).
+    pub cap: Option<usize>,
     pub rl: usize,
     pub rh: usize,
+    /// CCPxPPS; on the K22 the fixed pin (`Periph::route_k22_ccp`).
     pub pps: Option<usize>,
     pub flag: Flag,
     /// PPS output source code (Table 18-2: CCP1 = 0x05, CCP2 = 0x06).
@@ -68,7 +80,7 @@ impl Ccp {
             n,
             md: super::pmd(dev, &format!("CCP{n}MD")),
             con: addr(dev, &format!("CCP{n}CON"))?,
-            cap: addr(dev, &format!("CCP{n}CAP"))?,
+            cap: Some(addr(dev, &format!("CCP{n}CAP"))?),
             rl: addr(dev, &format!("CCPR{n}L"))?,
             rh: addr(dev, &format!("CCPR{n}H"))?,
             pps: addr(dev, &format!("CCP{n}PPS")),
@@ -88,7 +100,7 @@ impl Ccp {
             n,
             md: super::pmd(dev, &format!("CCP{n}MD")),
             con,
-            cap: con,
+            cap: None,
             rl: addr(dev, &format!("CCPR{n}L"))?,
             rh: addr(dev, &format!("CCPR{n}H"))?,
             pps: None,
@@ -103,7 +115,23 @@ impl Ccp {
 
     pub fn en(&self, m: &DataMem) -> bool {
         if super::pmd_off(m, self.md) { return false; }
-        if self.k22 { m.mem[self.con] & 15 != 0 } else { m.mem[self.con] & 0x80 != 0 }
+        if self.k22 { self.mode(m) != 0 } else { m.mem[self.con] & 0x80 != 0 }
+    }
+
+    /// The module drives its output pin, where it is switched there. By PPS that is the user's choice; on the K22 the pin belongs to
+    /// the port unless the mode uses it.
+    pub fn owns_pin(&self, m: &DataMem) -> bool {
+        !self.k22 || self.en(m) && matches!(self.mode(m), 2 | 8 | 9 | 12..=15)
+    }
+
+    /// A capture mode is selected and the module is on.
+    pub fn capturing(&self, m: &DataMem) -> bool {
+        self.en(m) && (3..=7).contains(&self.mode(m))
+    }
+
+    /// A compare mode is selected and the module is on.
+    pub fn comparing(&self, m: &DataMem) -> bool {
+        self.en(m) && matches!(self.mode(m), 1 | 2 | 8..=11)
     }
 
     /// The PWM output is active low (an ECCP of the K22 with CCPxM = 111x, PxA active low).
@@ -111,8 +139,9 @@ impl Ccp {
         self.k22 && self.ecc && m.mem[self.con] & 14 == 14
     }
 
+    /// The mode code; 0 (off) for the codes that are reserved on the K22.
     pub fn mode(&self, m: &DataMem) -> u8 {
-        m.mem[self.con] & 15
+        match m.mem[self.con] & 15 { 1 | 3 if self.k22 => 0, v => v }
     }
 
     pub fn ccpr(&self, m: &DataMem) -> u16 {

@@ -33,7 +33,7 @@ rules, datasheet citations, assumptions and known MDB differences.
 | S1: PIC18 core | HEX decoding, instruction timing, stack/context, CLI and debugger on Q10/Q41/K22 | Full GPR-snapshot differential gate across the compiler suite; known MDB differences must remain explicit |
 | S2: PIC16 core | Enhanced mid-range families listed in `MANUAL.md`, including 5-bit BSR 183xx | Broaden differential coverage to all device variants and compiler programs |
 | S3: interrupts/timers/config | Legacy and Q41 vectored interrupts, timers, configuration, reset/Sleep, watchdogs | Hardware measurements for documented assumptions and reset/timing differences |
-| S4: pins/serial/ADC/stimulus | PIC16/PIC18 pin connectivity, asynchronous serial, ADC variants, periodic clocks and reactive clients | Remaining ADC modes/families and unsupported serial/electrical protocols |
+| S4: pins/serial/ADC/stimulus | PIC16/PIC18 pin connectivity, asynchronous serial, ADC variants, periodic clocks and reactive clients | ADC auto-conversion triggers and unsupported serial/electrical protocols |
 | S5: storage/buses/DMA | EEPROM/flash, host buses, Q41 DMA arbitration and CRC scanner | Retire legacy compiler DMA replay tests after migrating their artificial mailbox/SFR feeds to native stimuli |
 | S6: debugger/editor | GUI editing/watchpoints/VCD, DWARF source stepping; DAP adapter and VS Code launcher with editor-host smoke coverage | Manual UI inspection; broader DAP conveniences such as disassembly and memory editing |
 
@@ -85,12 +85,15 @@ These are bounded follow-on tasks, not claims of complete silicon coverage:
   NVM-busy contention and silicon measurements of transfer/CRC timing.
 * Shared 16-bit PWM: non-FOSC clocks, external reset/automatic load sources and
   hardware load-request exclusion/propagation delays.
-* PIC16: additional ADC coverage and computation modes, physical MSSP SPI/I2C
-  waveforms and external clients beyond the existing OLED interface.
+* ADC: the computation unit is done on every ADCC part (`[A181]`-`[A184]`), the PIC16F18056/76 included. Left: auto-conversion triggers (ADACT),
+  the ADCRC clock, the capacitive divider.
+* PIC16: physical MSSP SPI/I2C waveforms.
 * MSSP (Q10/K22): 7-bit I2C client mode against a byte-level `[[i2c_host]]` is done (`[A160]`-`[A164]`, general call `[A167]`, host waveforms on the pins), and so are the 10-bit client modes (`[A168]`). Left: SBCDE, Sleep
-  wake-up on an address match, SPI client modes, firmware-driven pin levels read back by the client module (SCL held low by an outside `[[pin]]` is done, `[A165]`; SDA held low, as data bits and a read acknowledge, `[A166]`), PIC16 `[[i2c_host]]` pin waveforms (byte level is done), Q41 I2C client modes.
-* K22: CCP capture/compare, external Timer0 clock, remaining analog peripherals.
-* Across families: I2C arbitration and the remaining client modes, oscillator start-up/fail-safe behavior and electrical/analog behavior.
+  wake-up on an address match, firmware-driven pin levels read back by the client module (SCL held low by an outside `[[pin]]` is done, `[A165]`; SDA held low, as data bits and a read acknowledge, `[A166]`), PIC16 `[[i2c_host]]` pin waveforms (byte level is done). The SPI client modes are done against a byte-level `[[spi_host]]` (`[A194]`-`[A197]`); left: SCK, SDI and SS taken from the pins.
+* Q41 I2C: the client modes are done against `[[i2c_host]]` (`[A188]`-`[A193]`, byte level). Left: host with 10-bit addressing, multi-host modes, bus time-out, wake-up from Sleep,
+  pin waveforms. Q41 SPI: client mode.
+* K22: half- and full-bridge PWM of the ECCPs, external Timer0 clock, remaining analog peripherals.
+* Across families: I2C arbitration, oscillator start-up/fail-safe behavior and electrical/analog behavior.
 
 New models require a datasheet citation, explicit assumptions, meaningful
 engine-level tests, and updates to the manual and facts before being advertised.

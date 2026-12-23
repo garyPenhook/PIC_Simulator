@@ -1,6 +1,6 @@
-//! I2C host of the PIC18-Q41 (DS40002214G ch.36 p.603-660), host mode, 7-bit addressing (I2CxCON0 MODE = 100). Client modes,
-//! 10-bit addressing, bus time-out, bus collisions and clock stretching by a client are not modelled (a note is logged for
-//! the modes). The outside world is the `[[i2c]]` clients of the stimulus file (as for the Q10 MSSP); the bytes and
+//! I2C module of the PIC18-Q41 (DS40002214G ch.36 p.603-660). This file has the host mode with 7-bit addressing (I2CxCON0 MODE = 100);
+//! the client modes are in `i2cq/client.rs`. The host with 10-bit addressing, the multi-host modes, bus time-out, bus collisions and clock
+//! stretching by a client are not modelled (a note is logged for the modes). The outside world of the host is the `[[i2c]]` clients of the stimulus file (as for the Q10 MSSP); the bytes and
 //! conditions the host puts on the bus go to the same log. The bus has pull-ups and no other host. PPS, TRIS and the pins
 //! are not modelled. I2CxCLK other than FOSC/4 logs a note and runs as FOSC/4.
 //!
@@ -36,14 +36,17 @@
 //!   or a Stop.
 //! * `[A59]` A TXB write while TXBE = 0 sets TXWE and NACKIF and is dropped; a read of RXB with RXBF = 0 sets RXRE and
 //!   NACKIF and gives the old byte.
-//! * `[A60]` A TXB write with EN = 0 or MODE != 100 only fills TXB.
+//! * `[A60]` A TXB write with EN = 0 or in a mode that is not modelled only fills TXB.
 
 use crate::log::Log;
-use super::mssp::{I2cClient, I2cEv};
+use super::mssp::{I2cClient, I2cEv, I2cHost};
 use super::{addr, Flag};
 use crate::mem::DataMem;
 use devdesc::Device;
 use std::collections::BTreeSet;
+
+mod client;
+use client::Client;
 
 pub const CON0: u8 = 0;
 pub const CON1: u8 = 1;
@@ -101,6 +104,9 @@ pub struct I2cQ {
     rxb_a: usize,
     baud: usize,
     clk: usize,
+    btoc: Option<usize>,
+    adr: [usize; 4],
+    adb: [usize; 2],
     rxif: Flag,
     txif: Flag,
     i2cif: Flag,
@@ -131,12 +137,28 @@ pub struct I2cQ {
     sel: Option<(usize, bool)>,
     expect_addr: bool,
     read_idx: Option<u64>,
+    /// The client modes.
+    cl: Client,
+    /// CSD and ACNT as of the last look, for the client.
+    csd: bool,
+    acnt: bool,
+    /// An address the client received, on its way into I2CxADB0 / I2CxADB1.
+    adb_v: [Option<u8>; 2],
 }
 
 impl I2cQ {
+    /// The external host that drives the client modes. A script that is replaced ends at once; the new one starts when the client is next enabled.
+    pub fn set_host(&mut self, h: Option<I2cHost>) {
+        self.cl.off();
+        self.cl.host = h;
+    }
+    pub fn take_host(&mut self) -> Option<I2cHost> {
+        self.cl.host.take()
+    }
+
     /// Something is under way that `sync` must follow cycle by cycle (`Periph::tick` does not skip a sync meanwhile).
     pub fn busy(&self) -> bool {
-        !self.q.is_empty() || self.bfre_at.is_some()
+        !self.q.is_empty() || self.bfre_at.is_some() || self.cl.busy()
     }
 
     pub fn find(dev: &Device, n: u8) -> Option<(I2cQ, [usize; 10])> {
@@ -156,6 +178,9 @@ impl I2cQ {
             rxb_a: a("RXB")?,
             baud: a("BAUD")?,
             clk: a("CLK")?,
+            btoc: a("BTOC"),
+            adr: [a("ADR0")?, a("ADR1")?, a("ADR2")?, a("ADR3")?],
+            adb: [a("ADB0")?, a("ADB1")?],
             rxif: Flag::find(dev, &format!("I2C{n}RXIF"))?,
             txif: Flag::find(dev, &format!("I2C{n}TXIF"))?,
             i2cif: Flag::find(dev, &format!("I2C{n}IF"))?,
@@ -185,9 +210,18 @@ impl I2cQ {
             sel: None,
             expect_addr: false,
             read_idx: None,
+            cl: Client::default(),
+            csd: false,
+            acnt: false,
+            adb_v: [None; 2],
         };
         let regs = [s.con0, s.con1, s.stat0, s.stat1, s.pir, s.err, s.cnt[0], s.cnt[1], s.txb_a, s.rxb_a];
         Some((s, regs))
+    }
+
+    /// The registers the model reads from their stored bytes.
+    pub fn regs(&self) -> impl Iterator<Item = usize> + '_ {
+        [self.con2, self.pie, self.baud, self.clk].into_iter().chain(self.btoc).chain(self.adr).chain(self.adb)
     }
 
     fn en(&self, m: &DataMem) -> bool {
@@ -219,9 +253,21 @@ impl I2cQ {
     fn publish(&mut self, m: &mut DataMem, now: u64) {
         let bfre = self.en(m) && !self.mma && self.bfre_at.is_some_and(|b| now >= b);
         let c0 = m.mem[self.con0] & 0xC7 | u8::from(self.s) << 5 | u8::from(self.mdr) << 3;
-        m.mem[self.con0] = c0 & !0x10; // CSTR is client only
-        m.mem[self.con1] = m.mem[self.con1] & 0xC0 | u8::from(self.ackstat) << 5 | u8::from(self.p) << 3;
-        m.mem[self.stat0] = u8::from(bfre) << 7 | u8::from(self.mma) << 5 | u8::from(self.mma && self.rw) << 4;
+        let c = &self.cl;
+        m.mem[self.con0] = c0 | u8::from(c.cstr()) << 4;
+        m.mem[self.con1] = m.mem[self.con1] & 0xC1
+            | u8::from(self.ackstat) << 5
+            | u8::from(c.ackt) << 4
+            | u8::from(self.p) << 3
+            | u8::from(c.rxo) << 2
+            | u8::from(c.txu) << 1;
+        // R is the request of the last matching received address; what the host sends does not show in it (36.5.4 note 1)
+        m.mem[self.stat0] = u8::from(bfre) << 7 | u8::from(c.sma) << 6 | u8::from(self.mma) << 5 | u8::from(c.r) << 4 | u8::from(c.d) << 3;
+        for (v, a) in self.adb_v.iter_mut().zip(self.adb) {
+            if let Some(v) = v.take() {
+                m.mem[a] = v;
+            }
+        }
         m.mem[self.stat1] = u8::from(self.txwe) << 7 | u8::from(self.txbe) << 5 | u8::from(self.rxre) << 3 | u8::from(self.rxbf);
         m.mem[self.pir] = self.pirv;
         m.mem[self.err] = m.mem[self.err] & 7 | self.errv;
@@ -230,8 +276,8 @@ impl I2cQ {
         m.mem[self.txb_a] = self.txb;
         m.mem[self.rxb_a] = self.rxb;
         let on = |f: Flag, v: bool, m: &mut DataMem| if v { f.set(m) } else { f.clear(m) };
-        on(self.rxif, self.mma && self.rxbf, m);
-        on(self.txif, self.mma && self.txbe && self.cnt_v != 0, m);
+        on(self.rxif, self.rxbf && (self.mma || self.cl.rxif), m);
+        on(self.txif, (self.mma || self.cl.sma) && self.txbe && self.cnt_v != 0, m);
         on(self.i2cif, self.pirv & m.mem[self.pie] != 0, m);
         on(self.eif, (self.errv >> 4) & m.mem[self.err] & 7 != 0, m);
     }
@@ -244,9 +290,11 @@ impl I2cQ {
         if let Some(t) = &mut self.bfre_at {
             *t += d;
         }
+        self.cl.sleep(d);
     }
 
     fn reset(&mut self) {
+        self.cl.off();
         self.abort();
         self.st = St::Idle;
         self.s = false;
@@ -264,13 +312,20 @@ impl I2cQ {
     pub fn sync(&mut self, m: &mut DataMem, now: u64, ev: &mut Vec<u64>, i2c_log: &mut Log<(u8, u64, I2cEv)>, notes: &mut BTreeSet<String>) {
         if self.en(m) {
             let mode = m.mem[self.con0] & 7;
-            if mode != 4 {
-                notes.insert(format!("I2C{} MODE = {mode:03b} (client modes, 10-bit addressing) is not modelled", self.num));
+            if mode > 4 {
+                notes.insert(format!("I2C{} MODE = {mode:03b} (host with 10-bit addressing, multi-host) is not modelled", self.num));
+            } else if mode < 4 {
+                if self.cl.host.is_none() {
+                    notes.insert(format!("I2C{} client modes need an [[i2c_host]] stimulus (byte level, no pin waveforms); nothing drives the bus", self.num));
+                }
+                if self.btoc.is_some_and(|a| m.mem[a] & 7 != 0) {
+                    notes.insert(format!("I2C{} bus time-out (I2CxBTOC) is not modelled", self.num));
+                }
             } else if m.mem[self.clk] & 0x1F != 0 {
                 notes.insert(format!("I2C{} I2CxCLK other than FOSC/4 is not modelled; it runs as FOSC/4", self.num));
             }
         }
-        let before = (self.pirv, self.errv, self.rxbf, self.txbe, self.mma, self.cnt_v);
+        let before = (self.pirv, self.errv, self.rxbf, self.txbe, self.mma, self.cnt_v, self.cl.sma);
         while let Some(&(t, _, e)) = self.q.first() {
             if t > now {
                 break;
@@ -278,8 +333,11 @@ impl I2cQ {
             self.q.remove(0);
             self.step(m, t, e, i2c_log);
         }
+        if self.client(m) {
+            self.client_sync(m, now, i2c_log);
+        }
         self.publish(m, now);
-        if before != (self.pirv, self.errv, self.rxbf, self.txbe, self.mma, self.cnt_v) {
+        if before != (self.pirv, self.errv, self.rxbf, self.txbe, self.mma, self.cnt_v, self.cl.sma) {
             ev.push(now);
         }
     }
@@ -447,6 +505,7 @@ impl I2cQ {
     pub fn read_rxb(&mut self, m: &mut DataMem, now: u64) -> u8 {
         if self.rxbf {
             self.rxbf = false;
+            self.cl.rx_read(now);
             if self.st == St::StallRx {
                 self.mdr = false;
                 self.st = St::Rx;
@@ -474,24 +533,39 @@ impl I2cQ {
         self.sched(now + 2 * tt, Ev::LoadShift);
     }
 
-    pub fn write(&mut self, sub: u8, v: u8, now: u64, m: &mut DataMem, log: &mut Log<(u8, u64, I2cEv)>) {
+    pub fn write(&mut self, sub: u8, v: u8, now: u64, m: &mut DataMem, log: &mut Log<(u8, u64, I2cEv)>, notes: &mut BTreeSet<String>) {
         let tt = self.t(m);
         match sub {
             CON0 => {
                 let (was, en) = (self.en(m), v & 0x80 != 0);
-                m.mem[self.con0] = v & 0xC7 | m.mem[self.con0] & 0x28;
+                let old = m.mem[self.con0];
+                m.mem[self.con0] = v & 0xC7 | old & 0x28;
+                if (old ^ v) & 7 != 0 && old & 4 == 0 {
+                    self.cl.off();
+                }
                 if en && !was {
                     self.bfre_at = Some(now + 8 * self.pre(m));
                     self.sched(now + 3, Ev::Spurious); // [A58]
                 } else if was && !en {
                     self.reset();
                 }
+                if self.client(m) {
+                    self.cl.arm(now);
+                    if v & 0x10 == 0 {
+                        self.cl.cstr_cleared(now);
+                    }
+                }
                 if v & 0x20 != 0 && self.mma && self.st == St::PauseRestart {
                     self.do_restart(m, now, log);
                 }
             }
             CON1 => {
-                m.mem[self.con1] = v & 0xC0 | m.mem[self.con1] & 0x3F;
+                if v & !m.mem[self.con1] & 1 != 0 && self.client(m) && self.cl.in_address() {
+                    notes.insert(format!("I2C{}: CSD set between a Start and the 8th SCL edge holds SCL for good on the part (DS80000901 1.3.5); not modelled", self.num));
+                }
+                m.mem[self.con1] = v & 0xC1 | m.mem[self.con1] & 0x3E;
+                self.cl.rxo &= v & 4 != 0;
+                self.cl.txu &= v & 2 != 0;
                 if v & 8 != 0 && self.mma {
                     self.p = true; // [A57]
                     self.abort();
@@ -511,6 +585,7 @@ impl I2cQ {
                 if v & 4 != 0 {
                     self.txbe = true;
                     self.rxbf = false;
+                    self.cl.rx_read(now);
                     if self.st == St::StartPending {
                         self.abort();
                         self.st = St::Idle;
@@ -531,6 +606,7 @@ impl I2cQ {
                 } else {
                     self.txb = v;
                     self.txbe = false;
+                    self.cl.tx_loaded(now);
                     if self.host(m) {
                         match self.st {
                             St::Idle if !self.mma => {

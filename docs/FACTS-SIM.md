@@ -143,8 +143,8 @@ note is logged when a program turns one on.
 
 ## ADC (S4, `periph/adc.rs`, shared by `Periph` and the PIC16 core)
 
-Basic mode of the ADCC, PIC18F27/47Q10 (DS40002043F ch.33), then the Q41 and the PIC16 converters below. Parts whose data sheet is
-not in the document set get a note ("the ADC of this part is not modelled") until their timing is read from it.
+The converter of the ADCC, PIC18F27/47Q10 (DS40002043F ch.33), then the Q41 and the PIC16 converters, then the computation unit they
+share. A part without a sourced model gets a note ("the ADC of this part is not modelled").
 
 * ADGO = 1 with ADON = 1 starts a conversion (33.2.1 p.551). It lasts ADPRE + ADACQ ADC clocks (0 = not included,
   33.7.9 p.575, 33.7.10 p.576) plus **11.5 TAD** (33.1.4 p.549; the lib comments say 12). TAD = 2(ADCLK+1) Fosc periods
@@ -156,8 +156,8 @@ not in the document set get a note ("the ADC of this part is not modelled") unti
   none), clamped to the resolution.
 * `[A12]` the conversion starts in the cycle of the instruction that sets ADGO; `[A13]` ADGO written 1 with ADON = 0 reads 0
   and starts nothing; `[A14]` an ADCONT retrigger starts in the cycle the previous conversion ended.
-* Not modelled (note or ignored): FRC clock (ADCS = 1; ADGO never clears, with a note), computation (ADPREV, ADACC,
-  filters, thresholds, ADTIF), triggers (ADACT), double sampling, ADCAP/guard/precharge polarity, the pin and ANSEL state.
+* Not modelled (note or ignored): FRC clock (ADCS = 1; ADGO never clears, with a note), triggers (ADACT), ADCAP/guard/precharge
+  polarity, the pin and ANSEL state.
 * FVRCON: FVRRDY (read only) follows FVREN. `[A15]` at once; the data sheet gives only FVR04, a typical 25 us start-up
   (p.707), and the periph models do not know Fosc. A note is added when it is enabled.
 * Tests: `crates/picsim/tests/adc.rs`, `lib_adc` and `lib_adin` on `--engine sim`.
@@ -174,8 +174,8 @@ GO cleared on completion (40.2.2 p.720). Differences from the Q10:
   `[A19]` AD21 is a "typ" design-guidance value; on the PIC16F132xx it reads 12 TAD + 2 TCY (DS40002686B AD21 p.611), and the model uses 12 there; the model takes the 2 TCY as extra to the 14 TAD and starts counting at GO.
 * 12-bit result (FM = 1 right justified, FM = 0 shifted up four places, Figure 40-3 p.720); ADPCH is 8 bits (40.7.8 p.742).
 * `[A20]` GO written 1 by the instruction that sets ON (ON was 0) is ignored (p.720 "will not be set in the same instruction").
-* Same not-modelled list as the Q10 (ADCRC, computation, double sampling, ADACT, ADCP/CPRDY). Errata DS80000901H: 1.1.1 (ADC
-  dead on LFINTOSC/SOSC with BOR and FVR off) and 1.1.2 (double sample) are not modelled.
+* Same not-modelled list as the Q10 (ADCRC, ADACT, ADCP/CPRDY). Errata DS80000901H: 1.1.1 (ADC
+  dead on LFINTOSC/SOSC with BOR and FVR off) is not modelled, 1.1.2 (double sample) gives a note.
 * Tests: `q41_*` in `crates/picsim/tests/adc.rs`, `tests/exec_q41/lib_adc.bas` on the sim, `tests/sim/adc_q41.bas` (stimulus).
 
 ### PIC16 (`Pic16`: `sync_adc`, `adc_feed`, `tests/pic16_adc.rs`, `tests/sim/adc_p16.bas`)
@@ -195,6 +195,8 @@ through `raise_flag`, so it is a request arriving while the program runs (`[A108
   range of the format: -2047 .. 2046 in two's complement (Equation 33-4 p.493), +-2047 in sign/magnitude (Equation 33-3 p.492).
 * **ADCC, 10 bits, PIC16F131xx** (DS40002519D ch.32 p.441-473): the same registers without IC, FM and ADNCH; the result is 10 bits
   (Figure 32-3 p.443: left justified it fills ADRES bits 15..6), timing as above (AD21 p.557, ADACQ Table 32-8 p.467).
+* **ADCC, 10 bits, PIC16F18056/76** (DS40002325C ch.31): as the PIC16F131xx; 14 TAD + 2 TCY (AD21), ADPRE and ADACQ 13 bits in Fosc
+  clocks, GO not set by the instruction that sets ON.
 * **Simple 10-bit ADC, PIC16F152xx and PIC16F183xx** (DS40002195E ch.27 p.318-335, DS40001839E ch.22 p.236-250): ADCON0 = CHS<5:0>,
   GO (bit 1), ON (bit 0); ADCON1 = FM (bit 7), CS<2:0>; no ADCLK, ADPCH, ADPRE or ADACQ (the program waits the acquisition time),
   no continuous mode. TAD = 2, 4, 8, 16, 32, 64 Fosc for CS = 000, 100, 001, 101, 010, 110 (Table 27-1 p.320-321, Table 22-1 p.238);
@@ -207,8 +209,7 @@ through `raise_flag`, so it is a request arriving while the program runs (`[A108
   ON remains set"): GO is cleared, ADRES and ADIF are left alone, a later GO converts again (not documented, not measured). The
   ADCC says only that the ADC runs in Sleep with ADCRC: a conversion in flight at SLEEP waits for the wake-up and continues (as on the
   Q10, `Periph::thaw`), with a note.
-* **Not modelled:** PIC16F18056/76 ADC (DS40002325C is now supplied but its ADC model is not implemented), ADCRC, computation, ADACT triggers, double
-  sampling, ADCAP, guard rings, a partial result when GO is cleared mid-conversion (33.5.1 note 2 says ADRES gets "the results up to this
+* **Not modelled:** ADCRC, ADACT triggers, ADCAP, guard rings, a partial result when GO is cleared mid-conversion (33.5.1 note 2 says ADRES gets "the results up to this
   point"; here ADRES keeps its value).
 * FVRCON on the PIC16 core: FVRRDY (bit 6, read only) follows FVREN (bit 7) at once, `[A15]` (PIC16F17126/46 37.2 p.569: set when the
   circuits are stable; no time given); on the PIC16F152xx it is always 1 (DS40002195E 26.3.1 p.316 note 2). Both equal MDB
@@ -221,6 +222,43 @@ through `raise_flag`, so it is a request arriving while the program runs (`[A108
   FVREN there, the simulator does too.
 * Tests: `crates/picsim/tests/pic16_adc.rs` (conversion times, formats, differential mode, continuous mode, interrupt, simple ADC on
   four parts, Sleep, FVR), `tests/sim/adc_p16.bas` (Basil `ADin` on 16F17146 with the Q41's stimulus file: 2748, 0, 291).
+
+### Computation unit (`Comp` in `periph/adc.rs`, all ADCC parts)
+
+DS40002043F 33.5 and 33.7 (Q10), DS40002214G 40.5 (Q41), DS40002343F 33.4 (171xx), DS40002519D 32.4 (131xx), DS40002686B 32.4 (132xx),
+DS40002325C 31.4 (18056/76). The simple ADC and the K22 have none.
+* At the end of a conversion: ADPREV takes the old ADRES (PSIS = 1: the old ADFLTR), ADRES the result; ADIF and MATH are set.
+* MD: 0 basic (ADACC and ADCNT unchanged), 1 accumulate, 2 average, 3 burst average (ADACC += result), 4 low-pass filter
+  (ADACC += result - ADACC / 2^CRS). ADFLTR = ADACC / 2^CRS; ADCNT stops at 255. ADACC and ADCNT are cleared by ACLR (reads 0), in average
+  mode by a trigger that finds ADCNT >= ADRPT, in burst average mode by the trigger; a burst repeats by itself until ADCNT = ADRPT.
+* ADERR by CALC: 0 ADRES - ADPREV, 1 ADRES - ADSTPT, 2 ADRES - ADFLTR, 4 ADPREV - ADFLTR, 5 ADFLTR - ADSTPT, on the Q10 also 6 ADRES and
+  7 ADFLTR. With DSEN = 1 codes 1 and 2 use ADRES - ADPREV in the place of ADRES.
+* The signed threshold test is made after every computation in modes 0 and 1, otherwise once ADCNT >= ADRPT: UTHR, LTHR, and ADTIF by TMD.
+  With CONT = 1, SOI = 1 a threshold interrupt ends the continuous conversions.
+* DSEN = 1: two conversions make one computation, on S2 - S1. Without CONT the second one needs its own trigger; STAT = 100 between them
+  (the Q10 has no such code), and MATH cannot be cleared there. AOV and MATH are cleared by writing 0; the rest of ADSTAT is read only.
+* `[A181]` The unit works on right justified values whatever FM selects ("writes to ADRES are always right justified", DS40002325C 31.1.6;
+  the format does not affect ADACC, 31.4.3); FM only sets how ADRES and ADPREV read. A value the program writes to a register of the unit is
+  taken as right justified.
+* `[A182]` ADACC is signed in the text, yet AOV is defined as above 2^18 - 1 = 262143 (Q10: 16 bits, 65535), and 64 samples of 12 bits
+  need that range. So single-ended samples add without a sign, differential and double samples with one. AOV is also set when ADFLTR or ADERR
+  does not fit a signed 16-bit number ("ADACC or ADFLTR or ADERR registers have overflowed", DS40002343F 33.5.5; the Q10 names only ADACC and ADERR).
+  A pair overflows by the sum after both samples. The first sample of a pair is subtracted from ADACC when it ends, the second added; ADCNT, ADFLTR and ADERR change
+  after the second.
+* `[A183]` An overflow raises ADTIF ("if AOV is set, a threshold interrupt is signaled", 31.4.7) unless TMD = 0. The clear at a trigger clears
+  AOV as ACLR does; ACLR acts at once.
+* `[A184]` TMD = 011 excludes the limits, as the register description has it and MDB does; the text of 31.4.7 says "inclusive". A reserved CALC
+  leaves ADERR as it is, a reserved MD acts as basic mode, each with a note.
+* Errata: DS80000832 1.4.2 (Q10: burst average with ADDSEN = 1, ADCONT = 0 does not count past 1) gives a note; the model counts.
+  DS80000901H 1.1.2 (PIC18F06/16Q41 up to A6) and DS80001009E 1.1.1 (PIC16F17126/46 B0): with ADPRE = 0 and ADACQ = 0 the second sample of a pair
+  gets the maximum acquisition time; a note, the model adds none.
+* D-SIM-20 (decided: the sim follows the data sheets, MDB differs; silicon not measured), found with `scripts/adc_diff.py` on the Q10, the Q41 and the PIC16F13145 and 18056:
+  MDB shifts ADFLTR left instead of right, tests thresholds without a sign, counts ADCNT in basic mode, never clears ADACC and ADCNT in the
+  average and burst modes, treats every double sample as a computation with ADPREV = ADRES, gives 0 for the Q10's CALC 6 and 7, computes on
+  left justified values with FM = 0, makes 12-bit codes on the 10-bit Q10, and on the 18056 shows ADRES = 0 after the first
+  conversion of a program (its ADERR and the next ADPREV have the code). The script leaves those out (`compared`; `--all` shows them) and
+  checks the rest: ADRES, ADPREV, the sums, the low-pass recurrence, ADCNT, ADERR for CALC 0 and 1, UTHR/LTHR and ADTIF.
+* Tests: `crates/picsim/tests/adc_compute.rs` (PIC18F27Q10, 16Q41, PIC16F17146, 13145, 13245, 18056).
 
 ## Ports and pins (S4)
 
@@ -451,9 +489,9 @@ sends are printed by `basil-sim` as `spiN: ...`. Chip select (SS_out, SSET), SS_
 
 ## MSSP of the PIC18-Q10 (S5, `periph/mssp.rs`, DS40002043F ch.28)
 
-SPI host and I2C host, and the 7-bit and 10-bit I2C client modes (SSPM = 0110, 1110, 0111, 1111) against an external `[[i2c_host]]` (`[A160]`-`[A168]`). SPI slave modes,
-the the firmware controlled I2C host (SSPM = 1011) and multi-master bus collisions are not modelled (a
-note is printed; BCLxIF is never set). Pin waveforms, PPS/TRIS routing and SPI pin reception are covered by `[A155]`.
+SPI host and I2C host, and the 7-bit and 10-bit I2C client modes (SSPM = 0110, 1110, 0111, 1111) against an external `[[i2c_host]]` (`[A160]`-`[A168]`), and the SPI
+client modes (SSPM = 0100, 0101) against an external `[[spi_host]]` (`[A194]`-`[A197]`). The firmware controlled I2C host (SSPM = 1011) and multi-master
+bus collisions are not modelled (a note is printed for the mode; BCLxIF is never set). Pin waveforms, PPS/TRIS routing and SPI pin reception are covered by `[A155]`.
 The existing byte-level host engine still runs once SSPEN is set. The outside world comes
 from the stimulus file: `[[spi]]` (same as the Q41 SPI: `port` = MSSP number, `data`, `fill`) answers each exchanged byte, and `[[i2c]]`
 (`port`, `address` 7-bit, `data`, `fill` default FFh; several entries make several clients) are clients on the bus. `basil-sim` prints
@@ -491,7 +529,27 @@ NACKed and a read from nobody gives FFh.
 * `[A58]` EN = 0 resets the state machine (count kept); on EN = 1 SCIF and PCIF are set 3 cycles later (errata); BFRE = 8 prescaled clocks after
   the enable or a Stop.
 * `[A59]` TXB written with TXBE = 0 sets TXWE and NACKIF and is dropped; RXB read with RXBF = 0 sets RXRE and NACKIF and returns the old byte.
-* `[A60]` TXB written with EN = 0 or MODE != 100 only fills TXB. Client modes, 10-bit addressing, bus time-out, collisions and clock
+* `[A60]` TXB written with EN = 0 or in a mode that is not modelled only fills TXB. The host with 10-bit addressing, the multi-host modes, bus time-out, collisions and
+  clock stretching by a client are not modelled. The R bit does not follow an address the host mode sends (36.5.4 note 1).
+* Q41 I2C client modes (`periph/i2cq/client.rs`; DS40002214G 36.4.1 p.622-642, Figures 36-9, 36-10, 36-13 to 36-22, registers 36.5; `tests/i2cq_client.rs`): MODE 000 (four 7-bit
+  addresses), 001 (two, masked), 010 (two 10-bit addresses) and 011 (one, masked), against the byte-level `[[i2c_host]]` script (`port` = I2C module). The edges have their times, but
+  nothing is put on the pins.
+  * 7th falling SCL edge: RXBF = 1 holds SCL until RXB is read; with ABD = 1 also for a 10-bit low byte while the high byte is unread. 8th falling edge: a matching address sets SMA, R and
+    ADRIF and goes to ADB0 / ADB1 (ABD = 0) or RXB (ABD = 1); a data byte goes to RXB, sets WRIF and D and counts. ADRIE / WRIE hold SCL until the program clears CSTR, TXBE = 1
+    with a count until TXB is written.
+  * 9th clock: ACKDT, or ACKCNT for data with a count of 0; a NACK while TXWE, RXRE, TXU or RXO is set. Then ACKTIF, CNTIF for a count of 0, NACKIF for a NACK; ACKTIE holds SCL
+    after an ACK. Start, Restart and Stop set SCIF, RSCIF and PCIF; the last two clear SMA. Every reason to hold SCL has to be answered (I2CxCON0 note 3).
+  * `[A188]` SMA stays set after a NACK until the Stop or Restart (Figures 36-13, 36-16, 36-22, I2CxSTAT0; step 12 of 36.4.1.3.1 has the NACK clear it), but the module takes and sends
+    nothing more until then. ACKTIE does not hold SCL after a NACK (text and I2CxPIE note 2; Figure 36-15 does).
+  * `[A189]` I2CxRXIF stays until RXB is read or CLRBF, also after the Stop. I2CxTXIF needs SMA, TXBE and a count, as the text says, so it is also set while the client receives.
+  * `[A190]` ABD = 1 with RXB still full at an address: nothing holds SCL yet (SMA = 0), so the address is lost with RXO and a NACK.
+  * `[A191]` a byte lost by RXO still counts and sets WRIF. With CSD = 0 and a count of 0 an empty TXB sends FFh without TXU. ACNT loads the byte into I2CxCNTL (I2CxCNTH stays) and does
+    not count it.
+  * `[A192]` 10 bits: the pair (ADR0/1 or ADR2/3) whose high byte matched has to match the low byte; the read after a Restart needs the same pair, and any other address forgets it.
+    CNTIF is not set by the high byte with R/W = 0 (SMA is still 0).
+  * `[A193]` EN = 0 or another MODE drops the transfer, SCL and SMA; the script goes on with its next operation when the client is on again.
+  * Notes: no `[[i2c_host]]`; I2CxBTOC selecting a clock; CSD set between a Start and the 8th SCL edge, which holds SCL for good on the part (DS80000901 1.3.5). Wake-up from Sleep is
+    not modelled: the host waits. Not compared with MDB or silicon.
 * I2C client mode of the Q10 MSSP (DS40002043F 28.5 p.456-474, `periph/mssp.rs`, tests `tests/mssp.rs` `client_*`): sourced rules are in the module
   header (address match under SSPxMSK on A[7:1], BF / R/W / D/A, SSPOV and BOEN, SEN stretch, read address clears CKP, WCOL, AHEN / DHEN with ACKTIM,
   Start/Stop interrupts with SSPM = 1110 or SCIE / PCIE, CKP only holds SCL once the host has pulled it low).
@@ -506,10 +564,27 @@ NACKed and a read from nobody gives FFh.
   * `[A165]` an outside device holding SCL low (a `[[pin]]` driving the SCL pin low) stops the host's clock; its remaining waveform is delayed by the hold, to instruction granularity (a pulse shorter than the instruction it falls in is not seen). Tests `client_host_waits_while_an_outside_device_holds_scl_low` and `client_host_is_not_delayed_by_a_hold_that_has_ended` in `tests/mssp.rs`.
   * `[A166]` an outside device holding SDA low (a `[[pin]]` driving the SDA pin low) is wired-AND with the bus: a data bit it holds low at the rising SCL edge reads 0 (in a byte the host writes and in a byte the client sends), and on the ninth clock of a read it makes a host NACK read as an acknowledge (ACKSTAT = 0, CKP stays clear). Not modelled: a Start/Stop made by the outside device, the host's own view of the client's acknowledge, arbitration. PIC18 / K22 only. Tests `client_data_bit_held_low_*` and `client_host_nack_reads_as_ack_*` in `tests/mssp.rs`.
   * `[A167]` general call (DS40002043F 28.5.8 p.473, DS40001412H 15.5.8 p.234): with GCEN = 1 the address byte 00h (R/W clear) is taken as the module's own address whatever SSPxADD / SSPxMSK hold, and acknowledged like any address (BF, SSPxIF, AHEN stretching, overflow NACK; R/W = 0, D/A = 0). 00h with R/W set (01h) is not a general call. Tests `client_general_call_*` in `tests/mssp.rs`.
-  * `[A168]` 10-bit client (SSPM = 0111 / 1111; DS40002043F 28.5.1.2 p.457, 28.5.4 p.468, 28.5.5, 28.5.6.2 p.472, 28.5.8 p.473, 28.5.9 p.474; DS40001412H 15.5.1.2 p.219, 15.5.9 p.257): the first byte after a Start or Restart is compared as `11110 A9 A8` with SSPxADD<2:1> (SSPxMSK not applied; R/W ignored). A match with R/W clear is loaded and acknowledged like a 7-bit address (overflow NACK, AHEN); at its ninth falling edge UA is set with SSPxIF and SCL stays low, CKP untouched, until SSPxADD is written (which clears UA); the host waits as for CKP = 0. The next byte is the low address: all eight bits against SSPxADD under SSPxMSK<7:0>; UA and SSPxIF are set whether it matches or not; a match is loaded and acknowledged, a mismatch is NACKed with BF unchanged and its data bytes are not the client's. Firmware must write the high address back before the next address. A high byte with R/W set matches only after a full match (the prior match flag: set by the low byte match, cleared by a Stop, a new high byte with R/W clear, or a failed high byte), then behaves as a 7-bit read address (R/W = 1, no UA, CKP cleared). SEN does not stretch after an address byte (UA does) but does after data. A general call is as in `[A167]` and sets no UA; the byte after it is data. Assumptions the datasheet does not settle: a high byte NACKed for overflow or by AHEN software sets no UA and the module goes idle; a low byte received while BF / SSPOV is set is NACKed but still sets UA and SSPxIF; AHEN / DHEN apply to the low byte as to any matching address; a write to SSPxADD while UA = 0 only changes the address; SSPxADD is read at the byte's eighth falling edge. Tests `client_10bit_*` in `tests/mssp.rs`. Q41 has no I2C client mode yet.
+  * `[A168]` 10-bit client (SSPM = 0111 / 1111; DS40002043F 28.5.1.2 p.457, 28.5.4 p.468, 28.5.5, 28.5.6.2 p.472, 28.5.8 p.473, 28.5.9 p.474; DS40001412H 15.5.1.2 p.219, 15.5.9 p.257): the first byte after a Start or Restart is compared as `11110 A9 A8` with SSPxADD<2:1> (SSPxMSK not applied; R/W ignored). A match with R/W clear is loaded and acknowledged like a 7-bit address (overflow NACK, AHEN); at its ninth falling edge UA is set with SSPxIF and SCL stays low, CKP untouched, until SSPxADD is written (which clears UA); the host waits as for CKP = 0. The next byte is the low address: all eight bits against SSPxADD under SSPxMSK<7:0>; UA and SSPxIF are set whether it matches or not; a match is loaded and acknowledged, a mismatch is NACKed with BF unchanged and its data bytes are not the client's. Firmware must write the high address back before the next address. A high byte with R/W set matches only after a full match (the prior match flag: set by the low byte match, cleared by a Stop, a new high byte with R/W clear, or a failed high byte), then behaves as a 7-bit read address (R/W = 1, no UA, CKP cleared). SEN does not stretch after an address byte (UA does) but does after data. A general call is as in `[A167]` and sets no UA; the byte after it is data. Assumptions the datasheet does not settle: a high byte NACKed for overflow or by AHEN software sets no UA and the module goes idle; a low byte received while BF / SSPOV is set is NACKed but still sets UA and SSPxIF; AHEN / DHEN apply to the low byte as to any matching address; a write to SSPxADD while UA = 0 only changes the address; SSPxADD is read at the byte's eighth falling edge. Tests `client_10bit_*` in `tests/mssp.rs`. The client modes of the Q41 module are described with `[A188]`-`[A193]`.
   * Not modelled: SBCDE slave bus collision, Sleep wake-up on an address match (the host is paused in Sleep), SDA held low by an outside device while the module is not in a byte (spurious Start/Stop), arbitration,
     SDAHT, pin waveforms on PIC16 parts (their `[[i2c_host]]` runs at byte level only, test `i2c_host_drives_the_client_mode_of_a_pic16_mssp` in `tests/pic16_board.rs`).
-  stretching by a client are not modelled.
+* SPI client modes, SSPM = 0100 (SS pin control) and 0101 (`periph/mssp/client_spi.rs`; DS40002043F 28.2.2-28.2.5 p.446-450, Figures 28-6 to 28-8, SSPxSTAT, SSPxCON1, SSPxCON3;
+  DS40001412H 15.2.4-15.2.6 p.211-214; DS40002343F 31.2.2-31.2.5 and DS40002519D ch.30, the same module), on the Q10, K22 and PIC16 parts. The `[[spi_host]]` script drives SCK, SDI
+  and SS of the module; the pins, their PPS and TRIS are not looked at, and the clock always has the polarity and edge the module is set to. SDO reaches its pin on the PIC18 core.
+  * Bits come MSb first. The eighth moves the byte to SSPxBUF and sets BF and SSPxIF, at the last clock edge with both values of CKE. With BF still set SSPOV is set; SSPxBUF is
+    then updated only with BOEN = 1.
+  * A write to SSPxBUF also loads the shift register. While a byte is shifting it is dropped with WCOL: from the first clock edge with CKE = 0, from the falling edge of SS with CKE = 1.
+    Without a write the module sends back the byte it received before (the daisy chain of 28.2.3).
+  * SSPM = 0100: SS high clears the bit counter, the clock is ignored and SDO floats; SS falling copies SSPxBUF into the shift register again (Figure 28-6). SSPM = 0101 does not look at SS, so
+    a client that missed a bit stays out of step.
+  * The shift register works in Sleep and SSPxIF wakes the part (28.2.5), on both cores.
+  * Notes: no `[[spi_host]]`; CKE = 1 with SSPM = 0101 (28.2.4 note 2); SMP = 1 (note 3, ignored).
+  * `[A194]` the script runs only while SSPEN = 1 in one of the two modes, from its `at` on; switching off drops the operation in flight and the rest waits for the next enable. `select` takes
+    half a clock period; `release` a whole one, SS rising in its middle. The level of SS stays over a switch-off and a reset.
+  * `[A195]` with CKE = 0 a write is good again from SSPxIF on (28.2: a collision needs a byte in transmission; Figure 28-7 draws the detection active until SS rises), with CKE = 1 until the
+    next clock edge.
+  * `[A196]` SSPOV does not keep a later byte out of SSPxBUF once BF is clear; a byte that overflows sets SSPxIF too. Enabling the module copies SSPxBUF into the shift register, as SS falling does.
+  * `[A197]` SDO changes one Fosc period after its clock edge.
+  * Tests: `tests/spi_client_mode.rs`. Not compared with MDB or silicon.
 * Tests: `crates/picsim/tests/mssp.rs`; `tests/sim/spi_q10` and `tests/sim/i2c_q10` run the library `Spi` and `I2c` modules (compiled with
   `basil`) against clients.
 
@@ -783,7 +858,26 @@ vectors 0008h/0018h are those of the Q10. Tests: `tests/exec_k22` of the basil r
 * CCP1..CCP5 in PWM mode (`Ccp::k22`): no EN bit (CCPxM = 0 is off), duty = CCPRxL:DCxB, CCPxM = 111x makes P1A..P3A active low on the
   ECCPs, timer from CCPTMRS0/1 (00 = Timer2) (Registers 14-1 to 14-4 p.198-201); the pins are fixed and two move with CONFIG3H
   (`Periph::route_k22_ccp`: CCP1 RC2; CCP2 RC1/RB3 by CCP2MX; CCP3 RB5 or RC6/RE0 by CCP3MX; CCP4 RB0/RD1; CCP5 RA4/RE2, Tables 2, 3 p.6-8).
-  Half- and full-bridge outputs, capture and compare are not modelled (a note).
+  Half- and full-bridge outputs are not modelled (a note).
+* CCP1..CCP5 in capture and compare mode (14.1, 14.2 p.174-178, Registers 14-1, 14-2 p.198-200), all five alike, on Timer1, 3 or 5 by
+  CxTSEL (11 is reserved: a note). Capture: 0100 falling, 0101 rising, 0110 4th, 0111 16th rising edge of the pin; the prescaler is cleared
+  when the module leaves capture mode, not by a change between capture modes (14.1.4). Compare: 0010 toggle, 1000 set, 1001 clear, 1010
+  CCPxIF only, 1011 special event trigger: the timer is reset on its next clock without TMRxIF, and CCP5 sets GO/DONE when ADON = 1.
+  0001 and 0011 are reserved (off, with a note).
+* The CCPx pin belongs to the port unless the module drives it (PWM, 0010, 1000, 1001). Up to 0.2.25 the model gave RC2, RC1, RB5, RB0 and RA4
+  (RD1, RE2 on the 40/44-pin parts) to the CCPs all the time, so LATx never reached them.
+* `[A185]` An edge the program makes on the CCPx pin is captured (14.1.1 note). The timer value is that of the cycle in which the new level is
+  on the pin (`[A147]`); D-SIM-21: MDB takes the value at the start of the instruction that writes the latch, two less.
+* `[A186]` Selecting 1001 sets the output latch and 1000 clears it, as MDB does; the data sheet only says that CCPxCON = 0 clears it (14.2.1
+  note). D-SIM-21: MDB keeps the latch over CCPxCON = 0 and answers a match in the toggle mode with a short pulse; the model follows the data sheet.
+  A match in modes 1010 and 1011 changes neither the pin nor the latch (Registers 14-1, 14-2: the pin is unaffected).
+* A special event of CCP5 in Sleep starts no conversion: compare does not work properly there (14.2.5 p.178) and the ADC has a clock only with FRC (17.2.7 p.293), which is not
+  modelled. The flag is still set.
+* `[A187]` Capture and compare with the timer on FOSC are not allowed (14.1.2, 14.2.2 notes): a note, the model still counts. The false capture
+  interrupt after a mode change (14.1.3 "may be generated") is not modelled.
+* `[A61]` holds here too: with `tests/probe/ccp_k22.c` MDB shows CCPxIF and the pin changing at TMR1 = CCPR1, and a special event period of
+  CCPR1 + 1 clocks, at all 143 timer values both engines looked at. DS80000498K (25/45K22) lists nothing on capture or compare.
+  Tests: `crates/picsim/tests/k22_ccp.rs`.
 * Oscillator status (`Pic18::osc_status`): OSCCON.OSTS = 1 with SCS = 00, OSCCON.HFIOFS = 1 while the internal block clocks the part,
   OSCCON2.PLLRDY = 1 when the 4x PLL runs (SCS = 00 and PLLEN with FOSC 1000-1111, or PLLCFG with FOSC 0000-0111) (Registers 2-1, 2-2
   p.30-31, Table 2-1 p.28). `[A145]` the oscillators are stable at once (no start-up or PLL lock time) except as `[A157]` gives. `[A146]` the PLL follows Table 2-1:
@@ -980,7 +1074,8 @@ Sources below are the locally supplied DS40002214G. Tests are `tests/q41_dma.rs`
   SPI half-cycle clock edges. Serial clocks and in-flight output levels pause in Sleep.
   Limits: I2C clients remain byte-level devices; arbitrary external pin-driven I2C clients,
   clock stretching by a client device and arbitration/collisions are not modelled
-  (the client mode runs against a byte-level `[[i2c_host]]` whose waveforms reach the pins, `[A160]`, `[A164]`). Byte-level
+  (the client mode runs against a byte-level `[[i2c_host]]` whose waveforms reach the pins, `[A160]`, `[A164]`; the SPI client modes against a
+  byte-level `[[spi_host]]`, only SDO on its pin, `[A194]`). Byte-level
   I2C stimuli retain their existing abstract bus interface even without physical routing;
   board I2C devices still require their configured wiring. SPI SMP does not change sampling
   (SDI is sampled at the end of each bit). No hardware validation is claimed.

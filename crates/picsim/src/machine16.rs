@@ -291,8 +291,13 @@ impl Machine16 {
         self.debugger.cond_hit_data(&cond_before, |a| self.cpu.peek(a)).map(|(index, value)| Stop::Condition { index, value })
     }
 
-    /// Bytes of a variable (little endian) as the CPU would read them, without side effects.
+    /// Bytes of a variable (little endian) as the CPU would read them, without side effects. An address in the part's linear
+    /// data region (2000h up, where XC8 puts what does not fit a bank) is translated byte by byte, as an FSR would be.
     pub fn peek(&self, addr: u32, len: usize) -> Vec<u8> {
-        (0..len).map(|i| self.cpu.peek(addr + i as u32)).collect()
+        let linear = 0x2000..self.cpu.linear_end();
+        (0..len as u32)
+            .map(|i| addr.saturating_add(i))
+            .map(|a| self.cpu.peek(if linear.contains(&a) { crate::pic16::linear_to_data(a - 0x2000) as u32 } else { a }))
+            .collect()
     }
 }

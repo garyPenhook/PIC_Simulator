@@ -182,7 +182,7 @@ The parts the simulator can load are the files in `devices/`:
 | PIC16F152xx | 16F15213, 15214, 15223, 15224, 15243, 15244 | PIC16 enhanced | |
 | PIC16F153xx | 16F15313, 15323, 15324, 15325, 15344, 15345, 15354, 15355, 15356, 15375, 15376, 15385, 15386 and the **LF** variants 16LF15313 … 16LF15386 | PIC16 enhanced | Timers 0/1/2, CCP1/2, PWM3-6, EUSART (one on the 15313 and 15323, two on the others), MSSP (one up to the 15345, two on the 15354 and larger), the simple 10-bit ADC, the watchdog, program flash self-write with the application / boot block / SAF write protection (`[A172]`); no data EEPROM. The comparators C1/C2 are modelled (`[A173]`); CLC, NCO, CWG, DAC and ZCD are plain storage, as on the PIC16F183xx. `docs/FACTS-SIM.md` `[A170]` |
 | PIC16F171xx | 16F17126, 16F17146 | PIC16 enhanced | |
-| PIC16F180x6 | 16F18056, 16F18076 | PIC16 enhanced | |
+| PIC16F180x6 | 16F18056, 16F18076 | PIC16 enhanced | DS40002325C; 10-bit ADC with the computation unit, 14 TAD + 2 TCY |
 | PIC16F183xx | 16F18313, 18323, 18324, 18325, 18326, 18344, 18345, 18346 and the **LF** variants 16LF18313 … 16LF18346 | PIC16 enhanced (5-bit BSR) | |
 | dsPIC33CK | 33CK64MC105 | dsPIC33 (16-bit, DSP engine) | The core with its DSP engine, interrupt controller, oscillator/PLL, UART1-3, ADC, Timer1, NVM and watchdog; one instruction cycle is two Fosc clocks. Open problems are listed in `docs/APP-PROBLEMS.md` |
 
@@ -278,6 +278,7 @@ resolved signal. Q41 UART outputs retain TRIS control; Q10/K22 EUSART outputs en
 own driver. MSSP hosts expose SPI and open-drain I2C waveforms, including K22 fixed pins.
 SPI receives from its selected input pin when no `[[spi]]` byte client is supplied. I2C clients
 remain byte-level devices; external pin-driven I2C clients and clock stretching are not modelled.
+In SPI client mode the MSSP is clocked by an `[[spi_host]]` script and not by its pins; SDO is on its pin.
 
 ## UART terminal
 
@@ -757,17 +758,21 @@ The device has 256 byte registers and an eight-bit pointer. The first data byte 
 
 ## I2C host: `[[i2c_host]]`
 
-An external host that talks to the MSSP while it runs in I2C client mode (`SSPM` = `0110` or `1110`, 7-bit address; `0111` or `1111`, 10-bit address: the host sends `w 0xF6` (`11110 A9 A8 0`) then the low byte, the firmware writes SSPxADD after each UA, and a read is a `Sr` with `w 0xF7` after a full match; PIC18 Q10, tested there, and K22, which shares the module). It is byte level for the module, and the bus is shown on the pins: with SCL and SDA selected through PPS (both pins inputs, pulled up by a `[[pin]] level = 1`), PORTx reads the host's Start, bits, acknowledge and Stop as they happen. With SSPEN set the module owns the two pins, so LATx / TRISx do not change them and the module never reads them back. One outside effect is modelled on PIC18 / K22: a `[[pin]]` that drives the SCL pin low holds the host's clock, and the rest of its waveform is delayed by that time (to about an instruction). Data held low on SDA and arbitration are not modelled.
+An external host that talks to a module in I2C client mode: the MSSP of a PIC18 Q10 or K22 or of a PIC16, described first, or the I2C module of a Q41 (below).
+
+On the MSSP the script runs in I2C client mode (`SSPM` = `0110` or `1110`, 7-bit address; `0111` or `1111`, 10-bit address: the host sends `w 0xF6` (`11110 A9 A8 0`) then the low byte, the firmware writes SSPxADD after each UA, and a read is a `Sr` with `w 0xF7` after a full match; PIC18 Q10, tested there, and K22, which shares the module). It is byte level for the module, and the bus is shown on the pins: with SCL and SDA selected through PPS (both pins inputs, pulled up by a `[[pin]] level = 1`), PORTx reads the host's Start, bits, acknowledge and Stop as they happen. With SSPEN set the module owns the two pins, so LATx / TRISx do not change them and the module never reads them back. One outside effect is modelled on PIC18 / K22: a `[[pin]]` that drives the SCL pin low holds the host's clock, and the rest of its waveform is delayed by that time (to about an instruction). Data held low on SDA and arbitration are not modelled.
 
 ```toml
 [[i2c_host]]
-port = 1             # MSSP number, default 1
-at = 0               # the script starts at this cycle at the earliest, once SSPEN is set
+port = 1             # MSSP / I2C module number, default 1
+at = 0               # the script starts at this cycle at the earliest, once SSPEN (Q41: EN) is set
 period = 40          # SCL period in instruction cycles, default 40 (at least 2)
 ops = ["S", "w 0xA0", "w 0x12", "Sr", "w 0xA1", "r", "rn", "P"]
 ```
 
-`S`, `Sr` and `P` are Start, Repeated start and Stop. `"w 0xA0"` sends a byte (the address byte included, R/W in bit 0), `"r"` reads a byte and acknowledges it, `"rn"` reads a byte and does not. The run is shown in the `i2c` report like a host's traffic (`!` after a byte the MSSP did not acknowledge). The module honours SSPxADD / SSPxMSK, BF, SSPOV, BOEN, SEN, AHEN / DHEN, ACKDT / ACKTIM / ACKSTAT and CKP stretching: the host waits while CKP is 0. Clearing SSPEN or changing SSPM drops the operation in flight. General call (GCEN) is honoured (`[A167]`). 10-bit addressing, Sleep wake-up and bus arbitration are not modelled. On PIC16 parts the section is accepted at byte level only: the module runs against the host, but the PIC16 pin model does not put the MSSP waveforms on the pins. On PIC18 and K22 an outside device (a `[[pin]]` driving the pin low) holding SCL low stops the host's clock (`[A165]`), and one holding SDA low clears the data bits it covers at the rising SCL edge and turns a host NACK into an acknowledge (`[A166]`; no Start/Stop from it, no arbitration). On PIC16 the pin model is not fed back: an outside device holding SCL or SDA low changes nothing there.
+A module takes one `[[i2c_host]]`; a second entry for the same port is an error. `S`, `Sr` and `P` are Start, Repeated start and Stop. `"w 0xA0"` sends a byte (the address byte included, R/W in bit 0), `"r"` reads a byte and acknowledges it, `"rn"` reads a byte and does not. The run is shown in the `i2c` report like a host's traffic (`!` after a byte the MSSP did not acknowledge). The module honours SSPxADD / SSPxMSK, BF, SSPOV, BOEN, SEN, AHEN / DHEN, ACKDT / ACKTIM / ACKSTAT and CKP stretching: the host waits while CKP is 0. Clearing SSPEN or changing SSPM drops the operation in flight. General call (GCEN) is honoured (`[A167]`). Sleep wake-up and bus arbitration are not modelled. On PIC16 parts the section is accepted at byte level only: the module runs against the host, but the PIC16 pin model does not put the MSSP waveforms on the pins. On PIC18 and K22 an outside device (a `[[pin]]` driving the pin low) holding SCL low stops the host's clock (`[A165]`), and one holding SDA low clears the data bits it covers at the rising SCL edge and turns a host NACK into an acknowledge (`[A166]`; no Start/Stop from it, no arbitration). On PIC16 the pin model is not fed back: an outside device holding SCL or SDA low changes nothing there.
+
+**On a Q41** the script drives the I2C module in its client modes, `MODE` = `000` to `011`: up to four 7-bit or two 10-bit addresses, with or without a mask, and the general call. The address buffers (`ABD`), the byte count with `ACNT` and `ACKCNT`, the acknowledge bits, clock stretching with `CSTR` and `CSD`, and the `I2CxPIR` and `I2CxERR` flags follow the data sheet (`docs/FACTS-SIM.md` `[A188]`–`[A193]`). It is byte level: SCL and SDA do not appear on the pins and the pins are not read. The bus time-out, the multi-host modes and wake-up from Sleep are not modelled.
 
 ## SPI client: `[[spi]]`
 
@@ -781,6 +786,22 @@ fill = 0               # after data is used up, default 0
 ```
 
 On a PIC16 the host receives only what this section gives it: the level on the SDI pin is not read, so without a `[[spi]]` entry every byte is 0.
+
+## SPI host: `[[spi_host]]`
+
+An external host that clocks the MSSP while it runs in SPI client mode (`SSPM` = `0100` with the SS pin, `0101` without), on a PIC18 Q10 or K22 or on a PIC16. The Q41 has another SPI module; its client mode is not modelled and the section is an error there.
+
+```toml
+[[spi_host]]
+port = 1             # MSSP number, default 1
+at = 0               # the script starts at this cycle at the earliest, once SSPEN is set
+period = 40          # SCK period in instruction cycles, default 40 (at least 4)
+ops = ["select", "x 0x82", "wait 200", "x 0", "release"]
+```
+
+A module takes one `[[spi_host]]`; a second entry for the same port is an error. `select` and `release` pull SS low and high. `"x 0x82"` exchanges a byte, `"x 0x82 3"` only its first three bits, `"wait 200"` leaves a gap of 200 cycles. The host cannot be held up, so give the firmware time between two bytes with `wait`; a byte that comes before the last one was read sets `SSPOV`. What the module sent is shown in the `spi1:` line of the report.
+
+The script drives SCK, SDI and SS of the module directly: the pins, their PPS selections and TRIS are not looked at, and the clock always has the polarity and edge that `CKP` and `CKE` select. SDO appears on its pin on the PIC18 parts and floats while SS is high. `BF`, `SSPOV`, `BOEN`, `WCOL` and the reset of the bit counter by SS follow the data sheet, a byte that is not written sends back the one received before, and a byte received in Sleep wakes the part (`docs/FACTS-SIM.md` `[A194]`–`[A197]`).
 
 ## CLB netlist: `[clb]`
 
@@ -848,12 +869,13 @@ See section 8.
 | `[[uart]]`, `[[uart_device]]` | yes | yes | yes | yes | `[[uart]]` only |
 | `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes | yes (`channel` is the AN number) |
 | `[[led]]`, `[[oled]]` | yes | yes | yes | yes | **no** |
-| `[[i2c]]`, `[[spi]]` | yes | yes | yes | yes | **no** |
+| `[[i2c]]`, `[[spi]]`, `[[i2c_host]]` | yes | yes | yes | yes | **no** |
+| `[[spi_host]]` | yes | **no** | yes | yes | **no** |
 | `[[analog]]` (comparators) | yes | yes | — | PIC16F131xx, 132xx, 153xx and 171xx (an error on any other part) | **no** |
 | `[[mclr]]` | yes | yes | yes | **no** | **no** |
 | `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) | **no** |
 
-On a PIC16 or dsPIC33 part a section marked *no* is an **error** (`[[mclr]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART or an MSSP it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
+On a PIC16 or dsPIC33 part, and for `[[spi_host]]` on a Q41, a section marked *no* is an **error** (`[[mclr]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART or an MSSP it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
 
 ## Examples from the repository
 
@@ -936,13 +958,15 @@ Models exist for the following; a register of anything else is plain storage tha
 | Interrupts, `SLEEP` and wake-up | yes | yes | yes | yes |
 | Timer0, Timer1, Timer2 (Timer3–6 where present) | yes | yes | yes: the older Timer0 (FOSC/4), Timer1/3/5 (FOSC/4, FOSC, SOSC; Timer1 also its T1CKI pin RC0 and gate pin T1G RB5), Timer2/4/6 | yes. Timer0 and Timer1/3/5 can count the edges of their clock pin (`T0CKIPPS`, `TxCKIPPS`) and Timer1/3/5 can be gated by `TxGPPS`; the pin is driven by the stimulus file |
 | EUSART / UART | EUSART1/2, asynchronous | UART1–3 | EUSART1/2, asynchronous | EUSART, asynchronous |
-| ADC | yes | yes (12-bit) | yes (10-bit, ACQT acquisition) | yes (several variants) |
+| ADC | yes, with the computation unit (see below) | yes (12-bit), with the computation unit | yes (10-bit, ACQT acquisition) | yes: 12-bit on 171xx and 10-bit on 131xx, 132xx and 180x6 with the computation unit; the simple 10-bit ADC on 152xx, 153xx and 183xx |
 | Data EEPROM | yes | yes | yes (EECON1) | yes |
 | Program flash self-write | yes | yes | yes (64-byte blocks, TBLWT holding registers) | yes (the PIC16F153xx also honours the boot block, application block and SAF write protection fuses, `[A172]`) |
-| MSSP (SPI and I2C host) | yes | — | MSSP1/2 | I2C host mode, to drive the OLED |
-| SPI host | via MSSP | yes | via MSSP | — |
-| I2C host | via MSSP | yes | via MSSP | — |
-| CCP1/2 and PWM3/4 | yes | CCP1 capture, compare and PWM; standalone 16-bit PWM1–3 (see below) | CCP1 to CCP5, PWM mode only (single output) | CCP1 to CCP4 (capture, compare, standard PWM) on PIC16F131xx, 132xx, 152xx, 153xx, 171xx and 183xx; standalone 10-bit PWM on 131xx, 152xx, 153xx (PWM3-6), 180x6 and 183xx; standalone two-output 16-bit PWM1/2 on 171xx and 132xx (see below) |
+| MSSP (SPI and I2C, host and client) | yes | — | MSSP1/2 | yes; byte level, no pin waveforms |
+| SPI host | via MSSP | yes | via MSSP | via MSSP |
+| I2C host | via MSSP | yes | via MSSP | via MSSP |
+| SPI client (against `[[spi_host]]`) | via MSSP | — | via MSSP | via MSSP |
+| I2C client (against `[[i2c_host]]`) | via MSSP | yes, byte level, no pin waveforms | via MSSP | via MSSP |
+| CCP1/2 and PWM3/4 | yes | CCP1 capture, compare and PWM; standalone 16-bit PWM1–3 (see below) | CCP1 to CCP5: capture, compare (with the special event trigger, which on CCP5 starts the ADC) and PWM with a single output | CCP1 to CCP4 (capture, compare, standard PWM) on PIC16F131xx, 132xx, 152xx, 153xx, 171xx and 183xx; standalone 10-bit PWM on 131xx, 152xx, 153xx (PWM3-6), 180x6 and 183xx; standalone two-output 16-bit PWM1/2 on 171xx and 132xx (see below) |
 | CWG1, CWG2 | yes | yes, with source limits below | — | CWG1 on PIC16F153xx, 171xx, 180x6 and 183xx, CWG2 on the 183xx from 18324 up: all six modes, dead band, polarity, steering, auto-shutdown and restart, `CWGxIF`, outputs on pins through `RxyPPS`, operation in Sleep. Inputs: the CWGxPPS pin, CCP, PWM, comparators and CLC where these are modelled; NCO reads low with a note. Shutdown sources: the pin, comparators and CLC; the Timer2/4/6 ones never act, with a note. The HFINTOSC clock counts as Fosc (`[A177]`–`[A179]`) |
 | Comparators C1/C2 | yes | yes, Q41 analog pin mapping | — | PIC16F131xx, 132xx, 153xx, 171xx: C1/C2 with pin voltages from `[[analog]]`, FVR_Buffer2, POL, INTP/INTN, output on a pin through `RxyPPS`, wake from Sleep; no DAC or op-amp input, SYNC or hysteresis |
 | CLC1–CLC8 | yes | CLC1–CLC4 through CLCSELECT | — | CLC1–CLC4 (CLC1/2 on the 18313 and 18323) on PIC16F131xx, 132xx, 153xx, 171xx, 180x6 and 183xx: all eight logic modes, the CLCIN pins, CCP, PWM, comparator, IOCIF, EUSART TX, CWG1A/CWG1B and CLC outputs as inputs, CLCDATA, INTP/INTN, output on a pin through `RxyPPS`, operation in and wake from Sleep. Clock, timer, MSSP, NCO and ZCD inputs read low with a note, and of the other peripherals only the CWG takes a CLC output (`[A174]`–`[A176]`) |
@@ -985,6 +1009,8 @@ PIC16F171xx and PIC16F132xx PWM1/2 share the 16-bit engine described above: two 
 
 PIC16 and PIC18 `WPUx` raise otherwise undriven inputs; an explicit low stimulus wins. `ODCONx` makes a high output release the pin and a low output sink. A TRIS output's weak pull-up is disabled even while open drain releases it; use an external pull-up, such as the board OLED's bus pull-ups. ANSEL disables digital PORT/PPS readback while the board still sees the physical output. PIC18 K22 also honors the global active-low RBPU enable in INTCON2.
 
+**The computation unit of the ADC** (PIC18-Q10 and Q41, PIC16F131xx, 132xx, 171xx and 180x6). The basic, accumulate, average, burst average and low-pass filter modes, `ADFLTR`, the error calculation, the threshold test with `ADTIF`, stop on interrupt, continuous mode and double sampling follow the data sheet, and `ADSTAT` shows the stage of the conversion. As on the part, the program clears the accumulator (`ACLR`) before it starts. A reserved `CALC` or `MD` value adds a note. Not modelled: the auto-conversion triggers (`ADACT`), the ADCRC clock, and the capacitive-divider side (precharge polarity, guard rings, `ADCAP`). Where the data sheets leave a choice open, `docs/FACTS-SIM.md` `[A181]` to `[A184]` says what was chosen.
+
 **CCP on a PIC16 part.** CCP1 to CCP4 drive the pin whose `RxyPPS` holds the CCP's output code while that pin is an output (TRIS bit clear); PORTx and the board's LEDs see it. Compare and PWM run on the same Timer1/Timer2 as the program (CCPTMRS picks the timer). Compare and PWM timing follow MDB where the data sheet's equations differ from it: a compare match is the Timer1 clock after TMR1 reached CCPR; after a match of MODE 0001 or 1011 TMR1 restarts at 1, so the period is CCPR clocks; a PWM pin is set at the first cycle of the last Timer2 count and stays set for `ceil(duty / 4) + 1` counts (one count is 2^n cycles for a 1:2^n prescaler). Not modelled: the compare pulse modes (MODE 1010, 1011 set the flag only), capture sources other than the `CCPxPPS` pin, capture in Sleep, a timer clocked from Fosc, and the PIC16F180x6 (no output code table). CCPxIF in PWM mode is set when the pulse ends.
 
 ## Configuration words
@@ -998,6 +1024,8 @@ The simulator follows the data sheet. Where it differs from MDB it says so in `d
 * **D-SIM-1:** MDB loses part of the Timer0 prescaler count on a read of `TMR0L`; the data sheet clears the prescaler on writes only.
 * **D-SIM-2 (fixed):** the Q10/K22 core now runs the already-fetched instruction before an interrupt entry, as MDB and the PIC16 core do; a few phases of the `bcf INTCON,7` race still differ in the stacked address (`docs/FACTS-SIM.md`).
 * **D-SIM-18:** MDB counts the Q10 `ADACQ` in instruction cycles and converts in about 13.5 TAD; the simulator follows the register description (ADC clocks, 11.5 TAD).
+* **D-SIM-20:** MDB shifts the ADC's `ADFLTR` the wrong way, tests the thresholds without a sign, never clears the accumulator in the average modes and does not model double sampling; the simulator follows the data sheets.
+* **D-SIM-21:** on the K22 MDB's compare toggle mode only pulses the pin and `CCPxCON = 0` does not clear the output latch; the simulator does both as the data sheet says.
 * **D-SIM-5:** on PIC16F183xx with `PR2 = 0` MDB never sets the Timer2 flag; the simulator does, every prescaler × postscaler cycles, as the data sheet says.
 * MDB has no write time for EEPROM and flash; the simulator does, so cycle counts differ there while results agree.
 
