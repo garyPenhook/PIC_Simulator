@@ -2,6 +2,7 @@
 //! `--speed max|R` limits the run to a fraction R of real time (`1` = real time, `0.5`, `1/10`...) at `--fosc MHZ` (default derived from firmware oscillator settings); the default is `max`.
 //! `--bp` prints the cycle count each time one of the symbols is reached (at most `--bp-max`, default 20).
 
+use picsim::log::Log;
 use picsim::pace::{parse_ratio, Pace};
 use picsim::periph::I2cEv;
 use picsim::{Machine, Stop};
@@ -250,17 +251,29 @@ fn run() -> Result<ExitCode, String> {
             println!("tx{n}: {}", String::from_utf8_lossy(&bytes).escape_debug());
         }
     }
+    report_traffic(&m.cpu.p.spi_tx, &m.cpu.p.i2c_log, &m.cpu.p.pin_log, &m.cpu.p.board, m.cpu.cycles);
+    for n in &m.cpu.notes {
+        eprintln!("note: {n}");
+    }
+    if !m.cpu.m.unmodelled.is_empty() {
+        eprintln!("note: unmodelled SFRs touched: {}", m.cpu.m.unmodelled.iter().cloned().collect::<Vec<_>>().join(" "));
+    }
+    if stop == Stop::Unmodelled {
+        return Ok(ExitCode::from(3));
+    }
+    Ok(if stop == Stop::Halt || until.is_none() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// The `spi`, `i2c`, `pins`, `led` and `oled` lines of the report, the same for the PIC18 and the PIC16.
+fn report_traffic(spi: &Log<(u8, u64, u8)>, i2c: &Log<(u8, u64, I2cEv)>, pins: &Log<(u64, u8, u8, bool)>, board: &picsim::periph::Board, cycles: u64) {
     for n in 1..=2u8 {
-        let bytes: Vec<String> = m.cpu.p.spi_tx.iter().filter(|t| t.0 == n).map(|t| format!("{:02X}", t.2)).collect();
+        let bytes: Vec<String> = spi.iter().filter(|t| t.0 == n).map(|t| format!("{:02X}", t.2)).collect();
         if !bytes.is_empty() {
             println!("spi{n}: {}", bytes.join(" "));
         }
     }
     for n in 1..=2u8 {
-        let ev: Vec<String> = m
-            .cpu
-            .p
-            .i2c_log
+        let ev: Vec<String> = i2c
             .iter()
             .filter(|t| t.0 == n)
             .map(|t| match t.2 {
@@ -275,12 +288,12 @@ fn run() -> Result<ExitCode, String> {
             println!("i2c{n}: {}", ev.join(" "));
         }
     }
-    if !m.cpu.p.pin_log.is_empty() {
+    if !pins.is_empty() {
         // Peripheral-driven pins (RxyPPS): time in Fosc ticks (4 per instruction cycle) and the new level.
-        let ev: Vec<String> = m.cpu.p.pin_log.iter().map(|t| format!("R{}{}={}@{}", t.1 as char, t.2, u8::from(t.3), t.0)).collect();
+        let ev: Vec<String> = pins.iter().map(|t| format!("R{}{}={}@{}", t.1 as char, t.2, u8::from(t.3), t.0)).collect();
         println!("pins: {}", ev.join(" "));
     }
-    for l in &m.cpu.p.board.leds {
+    for l in &board.leds {
         let ev: Vec<String> = l.changes.iter().take(40).map(|(c, on)| format!("{}@{c}", u8::from(*on))).collect();
         println!(
             "led {} ({}, active {}): {}, on {} of {} cycles, {} changes{}{}",
@@ -289,13 +302,13 @@ fn run() -> Result<ExitCode, String> {
             if l.active_high { "high" } else { "low" },
             if l.on { "ON" } else { "off" },
             l.on_cycles,
-            m.cpu.cycles,
+            cycles,
             l.total_changes,
             if ev.is_empty() { "" } else { ": " },
             ev.join(" ")
         );
     }
-    for (i, o) in m.cpu.p.board.oleds.iter().enumerate() {
+    for (i, o) in board.oleds.iter().enumerate() {
         println!(
             "oled{} SSD1306 {:#04x} on SCL {} SDA {} ({}): {}, {} data bytes{}",
             i + 1,
@@ -314,19 +327,9 @@ fn run() -> Result<ExitCode, String> {
             print!("{}", o.ascii());
         }
     }
-    for n in &m.cpu.notes {
-        eprintln!("note: {n}");
-    }
-    if !m.cpu.m.unmodelled.is_empty() {
-        eprintln!("note: unmodelled SFRs touched: {}", m.cpu.m.unmodelled.iter().cloned().collect::<Vec<_>>().join(" "));
-    }
-    if stop == Stop::Unmodelled {
-        return Ok(ExitCode::from(3));
-    }
-    Ok(if stop == Stop::Halt || until.is_none() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// The PIC16 enhanced mid-range path: the core, Timer0/1/2 and the EUSART (milestones S2 and S4 of docs/SIMULATOR-PLAN.md).
+/// The PIC16 enhanced mid-range path (docs/SIMULATOR-PLAN.md).
 #[allow(clippy::too_many_arguments)]
 fn run16(
     dev: devdesc::Device,
@@ -429,6 +432,7 @@ fn run16(
             println!("tx{n}: {}", String::from_utf8_lossy(&bytes).escape_debug());
         }
     }
+    report_traffic(&m.cpu.spi_log, &m.cpu.i2c_log, &m.cpu.pin_log, &m.cpu.board, m.cpu.cycles);
     for n in &m.cpu.notes {
         eprintln!("note: {n}");
     }

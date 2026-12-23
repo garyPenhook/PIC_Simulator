@@ -128,7 +128,8 @@ fn var<'a>(d: &'a DebugInfo, f: &str, n: &str) -> &'a Var {
 /// One level of `rec(n, tag)` as `rec_levels` writes it (`p.x` is an `int8_t`, which XC8 calls `signed char`).
 fn level(n: u8, tag: u8) -> String {
     format!(
-        "{n} (0x{n:02X}) | {tag} (0x{tag:02X}) | {{{n} (0x{n:02X}), {tag} (0x{tag:02X}), 90 (0x5A), 13 (0x0D)}} | {{x = '.' ({}), y = {} (0x{:04X})}}",
+        "{n} (0x{n:02X}) | {tag} (0x{tag:02X}) | {{{n} (0x{n:02X}), {tag} (0x{tag:02X}), 90 (0x5A), 13 (0x0D)}} | {{x = {} (0x{:02X}), y = {} (0x{:04X})}}",
+        -i32::from(n),
         n.wrapping_neg(),
         1000 + u16::from(n),
         1000 + u16::from(n)

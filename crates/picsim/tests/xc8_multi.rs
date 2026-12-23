@@ -198,7 +198,7 @@ fn name_at_file_picks_the_copy_of_that_file() {
 fn path_addr_skips_a_constant_of_the_same_name() {
     use picsim::debuginfo::{Form, Kind, Ty, Var};
     let layout = Ty { bytes: 1, elem: 1, kind: Kind::Unsigned, array: false, name: "char".into(), form: Form::Scalar };
-    let var = |addr, unit, rom| Var { name: "tab".into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "char".into(), scope: None, param: false, rom, layout: layout.clone(), frame: None, unit, file_static: true };
+    let var = |addr, unit, rom| Var { name: "tab".into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "char".into(), scope: None, param: false, rom, layout: layout.clone(), frame: None, unit, file_static: true, block: None };
     let d = DebugInfo { units: vec!["a.c".into(), "b.c".into()], vars: vec![var(0x1F00, 0, true), var(0x30, 1, false)], ..DebugInfo::default() };
     assert_eq!(d.path_addr("tab"), Some((0x30, 1)));
     assert_eq!(d.path_ref("tab"), Some((0x1F00, 1, true)), "path_ref takes the first, a constant");

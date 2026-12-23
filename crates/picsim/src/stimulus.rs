@@ -24,7 +24,7 @@
 //! volts = 1.5         # 0 .. 6
 //! at = 0             # from this instruction cycle on; later entries replace earlier ones
 //!
-//! [[i2c]]            # a client on the I2C bus of MSSP `port` (Q10): ACKs `address` (7 bits), sends `data` then `fill` when read
+//! [[i2c]]            # a client on the I2C bus of MSSP `port` (Q10, K22, PIC16) or I2C module `port` (Q41): ACKs `address` (7 bits), sends `data` then `fill` when read
 //! port = 1            # MSSP number, default 1
 //! address = 0x50
 //! data = [0x12, 0x34]
@@ -36,7 +36,7 @@
 //! period = 40         # SCL period in instruction cycles, default 40
 //! ops = ["S", "w 0xA0", "w 0x12", "Sr", "w 0xA1", "r", "rn", "P"]   # S, Sr, P; "w b" sends a byte (the address included); "r" / "rn" reads a byte and acknowledges / not
 //!
-//! [[spi]]            # the client on an SPI host (Q41 SPI, Q10 MSSP): answers each exchanged byte with the next of `data`
+//! [[spi]]            # the client on an SPI host (Q41 SPI, the MSSP of the others): answers each exchanged byte with the next of `data`
 //! port = 1            # SPI number, default 1
 //! data = [0x12, 0x34] # bytes the client sends back, in order
 //! fill = 0            # sent after `data` is used up, default 0
@@ -580,19 +580,13 @@ impl Stimulus {
         Ok(())
     }
 
-    /// The same for a PIC16 core, which models the EUSART receivers, the ADC inputs and the port pins only: any other section is an
-    /// error rather than being ignored.
+    /// The same for a PIC16 core. A section it does not model is an error rather than being ignored.
     pub fn apply16(self, dev: &Device, cpu: &mut crate::pic16::Pic16) -> Result<(), String> {
-        let other = [
-            ("spi", !self.spi.is_empty()),
-            ("i2c", !self.i2c.is_empty()),
-            ("mclr", !self.mclr.is_empty()),
-        ];
         if self.clb.is_some() && !cpu.has_clb() {
             return Err(format!("{}: the part has no CLB", dev.device.name));
         }
-        if let Some((n, _)) = other.iter().find(|(_, used)| *used) {
-            return Err(format!("{}: [[{n}]] is not modelled on PIC16 parts yet; only [[uart]], [[uart_device]], [[i2c_host]] (byte level), [[adc]], [[analog]] (comparators), [[pin]]/[[port]], [[bounce]], [[clock]], [[led]] and [[oled]] are", dev.device.name));
+        if !self.mclr.is_empty() {
+            return Err(format!("{}: [[mclr]] is not modelled on PIC16 parts yet; every other section is", dev.device.name));
         }
         for o in &self.board.oleds {
             if let Bus::I2c(n) = o.bus
@@ -601,7 +595,9 @@ impl Stimulus {
                 return Err(format!("{}: the part has no MSSP{n} in the simulator; an [[oled]] needs bus = \"gpio\" (bit-banged) or an MSSP the part has", dev.device.name));
             }
         }
-        if let Some((port, _)) = self.i2c_host.iter().find(|(port, _)| !cpu.has_mssp(*port)) { return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name)); }
+        // nothing is attached unless everything can be
+        let buses = self.i2c_host.iter().map(|x| x.0).chain(self.i2c.iter().map(|x| x.0)).chain(self.spi.iter().map(|x| x.0));
+        if let Some(port) = buses.into_iter().find(|&port| !cpu.has_mssp(port)) { return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name)); }
         if let Some((port, _)) = self.uart_devices.iter().find(|(port, _)| !cpu.has_uart(*port)) { return Err(format!("{}: no UART{port}", dev.device.name)); }
         let pins = cpu.pins();
         for p in self.board.leds.iter().map(|l| l.pin).chain(self.board.oleds.iter().flat_map(|o| [o.scl, o.sda])).chain(self.bounce_pins.iter().copied()).chain(self.clocks.iter().map(|c| c.pin)) {
@@ -652,6 +648,8 @@ impl Stimulus {
         for (port, h) in self.i2c_host {
             if !cpu.i2c_host(port, h) { return Err(format!("{}: no MSSP{port} in the simulator", dev.device.name)); }
         }
+        for (port, c) in self.i2c { cpu.i2c_client(port, c); }
+        for (port, c) in self.spi { cpu.spi_client(port, c); }
         for (port, rule) in self.uart_devices { cpu.uart_reply(port, rule); }
         for (port, s) in self.uart {
             cpu.rx_send(port, s);

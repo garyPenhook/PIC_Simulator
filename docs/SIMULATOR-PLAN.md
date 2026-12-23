@@ -35,7 +35,7 @@ rules, datasheet citations, assumptions and known MDB differences.
 | S3: interrupts/timers/config | Legacy and Q41 vectored interrupts, timers, configuration, reset/Sleep, watchdogs | Hardware measurements for documented assumptions and reset/timing differences |
 | S4: pins/serial/ADC/stimulus | PIC16/PIC18 pin connectivity, asynchronous serial, ADC variants, periodic clocks and reactive clients | Remaining ADC modes/families and unsupported serial/electrical protocols |
 | S5: storage/buses/DMA | EEPROM/flash, host buses, Q41 DMA arbitration and CRC scanner | Retire legacy compiler DMA replay tests after migrating their artificial mailbox/SFR feeds to native stimuli |
-| S6: debugger/editor | GUI editing/watchpoints/VCD, DWARF source stepping; DAP adapter and VS Code launcher with editor-host smoke coverage | Manual UI inspection; broader DAP conveniences such as disassembly, data breakpoints and expandable variable trees |
+| S6: debugger/editor | GUI editing/watchpoints/VCD, DWARF source stepping; DAP adapter and VS Code launcher with editor-host smoke coverage | Manual UI inspection; broader DAP conveniences such as disassembly and memory editing |
 
 ## Recent completion
 

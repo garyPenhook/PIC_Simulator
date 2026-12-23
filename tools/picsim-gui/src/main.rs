@@ -2012,7 +2012,7 @@ mod caller_frame_tests {
 
     fn var(name: &str, addr: u32, scope: Option<usize>) -> Var {
         let layout = Ty { bytes: 1, elem: 1, kind: Kind::Unsigned, array: false, name: "unsigned char".into(), form: Form::Scalar };
-        Var { name: name.into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "unsigned char".into(), scope, param: false, rom: false, layout, frame: None, unit: 0, file_static: false }
+        Var { name: name.into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "unsigned char".into(), scope, param: false, rom: false, layout, frame: None, unit: 0, file_static: false, block: None }
     }
 
     /// main 0x100..0x200 and mid 0x200..0x300 and leaf 0x300..0x400 have variables; empty 0x400..0x500 has none.
@@ -2078,7 +2078,7 @@ mod watch_tests {
 
     fn var(name: &str, addr: u32, unit: usize, file_static: bool) -> Var {
         let layout = Ty { bytes: 1, elem: 1, kind: Kind::Unsigned, array: false, name: "unsigned char".into(), form: Form::Scalar };
-        Var { name: name.into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "unsigned char".into(), scope: None, param: false, rom: false, layout, frame: None, unit, file_static }
+        Var { name: name.into(), addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "unsigned char".into(), scope: None, param: false, rom: false, layout, frame: None, unit, file_static, block: None }
     }
 
     /// Two files, a.c (main 0x100..0x200) and b.c (bump 0x200..0x300), each with its own `static count`; `shared` is b.c's.

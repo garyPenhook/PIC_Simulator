@@ -132,6 +132,11 @@ impl Uart {
         high
     }
 
+    /// No character sent has an edge after cycle `at`.
+    pub fn tx_quiet(&self, at: u64) -> bool {
+        self.tx_frames.back().is_none_or(|&(start, bit, _, width)| start + bit * (u64::from(width) + 2) <= at)
+    }
+
     pub fn tx_times(&self, from: u64, to: u64) -> impl Iterator<Item = u64> + '_ {
         self.tx_frames.iter().flat_map(|&(start, bit, _, width)| (0..=u64::from(width) + 2).map(move |n| start + bit * n))
             .filter(move |&t| from < t && t <= to && self.pin_paused.is_none_or(|paused| t <= paused))

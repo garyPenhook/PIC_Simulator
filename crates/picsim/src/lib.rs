@@ -8,6 +8,7 @@ pub mod debuginfo;
 pub mod debugger;
 pub mod disasm;
 pub mod drive;
+pub mod expr;
 pub mod hex;
 pub mod lines;
 pub mod log;

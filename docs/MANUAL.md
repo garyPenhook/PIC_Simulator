@@ -147,7 +147,7 @@ XC8 writes `prog.hex` beside `prog.elf`. Load either one, with `pic-sim` or `bas
 |---|---|---|
 | Source pane, breakpoints on a C line, Line / Line over / Out, call stack with lines | Yes | `.c` files (and `.h` files that hold code) are source. The assembly XC8 generates (`prog.s`, `startup.s`) is not shown |
 | Routines by name | Yes | `--until`, `--bp`, the call stack. Library routines from XC8's own sources appear too |
-| Variables tab, Watch by name | Globals, locals and parameters of integer (up to 64 bits, signed or not), `float`/`double` (XC8 4.00 makes both 32-bit), `_Bool`, `char`, `unsigned char`, array, structure, union, enumeration, bit-field and pointer types, including `volatile`, `const` and `typedef` names (`uint8_t`). A structure shows as `{x = 7 (0x07), y = -300 (0xFED4)}`, an enumeration as `GREEN (5)`, a pointer as its address and, when it points into data memory, the value there (`0x15 -> 42 (0x2A)`; `NULL` for zero). Watch also takes a member or element: `pt.x`, `sh.tag[1]`, `pts[1].y` (add `:bytes` for more than one byte) | At `-O0` XC8 gives each variable a fixed address, which is what the simulator reads. A pointer to its own structure type (`struct node *next`) shows what it points at one level down (`next = 0x15 -> {v = 2, next = NULL}`), so a ring of nodes ends. A pointer into program memory (a `const char *` to a string literal, a pointer to a `const` table) shows the byte it points at too, on a PIC18 and a PIC16 alike. A `const` variable that XC8 keeps in program memory (a lookup table, a table of strings) is read from there and shows its values; Watch takes it too (`tab`, `tab[1]`, add `:bytes` for more) and reads program memory, marking the address `prog`. A function pointer shows its address and the routine it enters (`0x00109A -> a`) |
+| Variables tab, Watch by name | Globals, locals and parameters of integer (up to 64 bits, signed or not), `float`/`double` (XC8 4.00 makes both 32-bit), `_Bool`, `char` (shown as a character), `signed char` and `unsigned char` (shown as numbers), array, structure, union, enumeration, bit-field and pointer types, including `volatile`, `const` and `typedef` names (`uint8_t`). A structure shows as `{x = 7 (0x07), y = -300 (0xFED4)}`, an enumeration as `GREEN (5)`, a pointer as its address and, when it points into data memory, the value there (`0x15 -> 42 (0x2A)`; `NULL` for zero). Watch also takes a member or element: `pt.x`, `sh.tag[1]`, `pts[1].y` (add `:bytes` for more than one byte) | At `-O0` XC8 gives each variable a fixed address, which is what the simulator reads. A pointer to its own structure type (`struct node *next`) shows what it points at one level down (`next = 0x15 -> {v = 2, next = NULL}`), so a ring of nodes ends. A pointer into program memory (a `const char *` to a string literal, a pointer to a `const` table) shows the byte it points at too, on a PIC18 and a PIC16 alike. A `const` variable that XC8 keeps in program memory (a lookup table, a table of strings) is read from there and shows its values; Watch takes it too (`tab`, `tab[1]`, add `:bytes` for more) and reads program memory, marking the address `prog`. A function pointer shows its address and the routine it enters (`0x00109A -> a`) |
 | Programs of several `.c` files | Yes | Each file's routines, globals and lines come from that file. A `static` variable that two files both define (`static int count;` in each) appears twice in the Variables tab, each named with its file (`count (util.c)`). Two `static` routines of one name are told apart the same way in the call stack. Watch reads the copy belonging to the file of the routine the PC is in, and names that file. Write `name@file.c` (`count@util.c`, `helper@main.c`; the file name without its folder) to pick one copy in Watch, `--until`, `--bp` and `--dump`. `basil-sim` refuses the bare name of such a symbol (section 11). An `extern` declaration adds nothing: the variable is the one its defining file describes (tested at `-O0` on a PIC18 and a PIC16 part) |
 | Software stack (`-mstack=reentrant`, `-mstack=hybrid`) | Yes | The parameters and locals XC8 keeps on the stack are read from the frame of each call: the current routine's, and every caller's, one per level of a recursion (tested at `-O0` on a PIC18 and a PIC16 part, reentrant and hybrid, and a tail call at `-O3`). See *Software stack* below |
 | Optimised builds (`-O1` and up) | Yes | XC8 4.00 still gives every variable it describes a fixed address, so the Variables tab and Watch read the right values (tested at `-O1`, `-O2`, `-Os` and `-O3` on a PIC18 and a PIC16 part) | The optimiser merges and reorders lines, so stepping jumps about. A local the compiler folds into a constant has no entry at all (at `-O0` too). At `-O2` and above the compiler overlays the locals of routines that are not running, so a routine's locals and parameters are meaningful only while it is on the call stack; a global the compiler folds away (`total` at `-Os`/`-O3`) has no entry. |
@@ -451,7 +451,7 @@ basil-sim --help | --version
 
 The program runs from reset until it stops, then `basil-sim` prints a report and exits.
 
-**PIC16 parts report less.** The PIC16 path prints the stop line, `--bp` lines (without the timer values), `--dump` values, `tx` text and the notes. It does not print the `spi`, `i2c`, `pins`, `led` and `oled` lines, and `--config` is refused (`--config is not supported for PIC16 parts yet`). For LEDs and an OLED on a PIC16 part use `pic-sim`, which draws them. The descriptions below say *(PIC18 only)* where this applies.
+**PIC16 parts** get the same report as the PIC18, with two differences: `--bp` lines have no timer values, and `--config` is refused (`--config is not supported for PIC16 parts yet`). The dsPIC33 has its own list in section 10.
 
 ## Options
 
@@ -526,13 +526,13 @@ The decimal value is the little-endian combination of the bytes, followed by the
 
 **Serial.** `tx1: …`, `tx2: …` and so on, one line per EUSART/UART that sent anything (UART3 on the Q41 parts included), show what it transmitted, as a string with control characters escaped (`\r\n`).
 
-**SPI (PIC18 only).** `spi1: 9F 00 00` lists the bytes the program sent through SPI 1, in hex.
+**SPI.** `spi1: 9F 00 00` lists the bytes the program sent through SPI 1, in hex.
 
-**I2C (PIC18 only).** `i2c1: S 6FW! P` is the bus activity of the hardware I2C host: `S` start, `Sr` repeated start, `P` stop, an address as `<7-bit hex>` followed by `R` or `W`, data bytes in hex, and a `!` after an address or written byte that nobody acknowledged, or after a byte the host answered with NACK (the last byte of a read). The example is a write to address 6F that no device answered. A complete transaction with a client at 50 looks like `S 50W 10 Sr 50R CA FE! P`.
+**I2C.** `i2c1: S 6FW! P` is the bus activity of the hardware I2C host: `S` start, `Sr` repeated start, `P` stop, an address as `<7-bit hex>` followed by `R` or `W`, data bytes in hex, and a `!` after an address or written byte that nobody acknowledged, or after a byte the host answered with NACK (the last byte of a read). The example is a write to address 6F that no device answered. A complete transaction with a client at 50 looks like `S 50W 10 Sr 50R CA FE! P`.
 
-**Pin log (PIC18 only).** `pins: RC3=1@4 RC3=0@96 …` lists changes of pins that a peripheral drives (PPS outputs: PWM, serial TX, SPI, CWG …), as `R<port><bit>=<level>@<time>`. The time is in **oscillator ticks**, four per instruction cycle.
+**Pin log.** `pins: RC3=1@4 RC3=0@96 …` lists changes of pins that a peripheral drives (PPS outputs: PWM, serial TX, SPI, CWG …), as `R<port><bit>=<level>@<time>`. The time is in **oscillator ticks**, four per instruction cycle. On a PIC16 it is exact to the instruction cycle, and the clock and data lines of the MSSP are not in the list, because that model works with whole bytes; the `spi` and `i2c` lines have its traffic.
 
-**LEDs (PIC18 only).** One line for each LED in the stimulus file:
+**LEDs.** One line for each LED in the stimulus file:
 
 ```
 led heartbeat (RB0, active high): ON, on 11999995 of 20000001 cycles, 3 changes: 1@2 0@8000004 1@16000008
@@ -541,7 +541,7 @@ led error (RB1, active low): off, on 8000006 of 20000001 cycles, 4 changes: 1@1 
 
 It gives the final state, the cycles lit out of the total, the number of changes and the first 40 changes as `level@cycle`.
 
-**OLED (PIC18 only).** A line `oled1 SSD1306 0x3c on SCL RC3 SDA RC4 (I2C1): display on, 1030 data bytes`, followed, if the display is on, by the picture drawn as text. If the display did not answer, `NOT WIRED: <reason>` is appended.
+**OLED.** A line `oled1 SSD1306 0x3c on SCL RC3 SDA RC4 (I2C1): display on, 1030 data bytes`, followed, if the display is on, by the picture drawn as text. If the display did not answer, `NOT WIRED: <reason>` is appended.
 
 **Notes (standard error).** `note: …` lines for things the model flags, and finally `note: unmodelled SFRs touched: …`, the registers of unmodelled peripherals that the program used. Notes go to standard error, so the report on standard output stays clean for scripts.
 
@@ -730,7 +730,7 @@ at = 0
 
 ## I2C client: `[[i2c]]`
 
-A device on the I2C bus of a hardware host (PIC18 only: Q10 MSSP, Q41 I2C).
+A device on the I2C bus of a hardware host: the MSSP of a PIC16 or a PIC18, or the I2C module of a Q41.
 
 ```toml
 [[i2c]]
@@ -771,7 +771,7 @@ ops = ["S", "w 0xA0", "w 0x12", "Sr", "w 0xA1", "r", "rn", "P"]
 
 ## SPI client: `[[spi]]`
 
-The device at the other end of an SPI host (PIC18 only).
+The device at the other end of an SPI host, on a PIC16 or a PIC18.
 
 ```toml
 [[spi]]
@@ -779,6 +779,8 @@ port = 1               # SPI / MSSP number, default 1
 data = [0xEF, 0x40]    # the byte returned for each byte the host exchanges, in order
 fill = 0               # after data is used up, default 0
 ```
+
+On a PIC16 the host receives only what this section gives it: the level on the SDI pin is not read, so without a `[[spi]]` entry every byte is 0.
 
 ## CLB netlist: `[clb]`
 
@@ -846,12 +848,12 @@ See section 8.
 | `[[uart]]`, `[[uart_device]]` | yes | yes | yes | yes | `[[uart]]` only |
 | `[[adc]]` | yes | yes | yes (`channel` is the AN number, the CHS value) | yes | yes (`channel` is the AN number) |
 | `[[led]]`, `[[oled]]` | yes | yes | yes | yes | **no** |
-| `[[i2c]]`, `[[spi]]` | yes | yes | yes | **no** | **no** |
+| `[[i2c]]`, `[[spi]]` | yes | yes | yes | yes | **no** |
 | `[[analog]]` (comparators) | yes | yes | — | PIC16F131xx, 132xx, 153xx and 171xx (an error on any other part) | **no** |
 | `[[mclr]]` | yes | yes | yes | **no** | **no** |
 | `[clb]` | **no** | **no** | **no** | PIC16F131xx and PIC16F132xx only (an error on any other part) | **no** |
 
-On a PIC16 or dsPIC33 part a section marked *no* is an **error** (`[[spi]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
+On a PIC16 or dsPIC33 part a section marked *no* is an **error** (`[[mclr]] is not modelled on PIC16 parts yet…`) rather than being ignored. A PIC16 stimulus is also an error if it names a pin or port the part lacks, an EUSART or an MSSP it does not have, or an OLED on an I2C module the simulator does not model for that part (use `bus = "gpio"` instead).
 
 ## Examples from the repository
 
@@ -1117,9 +1119,12 @@ Continue, Pause, Restart and instruction breakpoints always work. For an XC-DSC 
 
 * breakpoints on C lines and line stepping;
 * the call stack with each routine and line;
-* the Variables view, with the globals and the locals of the selected frame;
-* `evaluate` of a variable's name;
+* the Variables view, with the globals and the locals of the selected frame; structures and arrays open;
+* expressions in Watch and on hover (`squares[i] + p.x`);
+* conditions, hit counts and log messages on breakpoints;
 * data breakpoints on a global.
+
+`docs/DAP.md` describes these for all the families.
 
 A basil program has no source lines: *Step Into* and *Step Over* go by instruction, the call stack shows addresses, and the Variables view is empty.
 

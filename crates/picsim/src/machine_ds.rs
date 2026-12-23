@@ -197,14 +197,22 @@ impl MachineDs {
     /// Runs a source-line step for at most `budget` instructions: `None` not finished, `Some(None)` on a new line (or, for
     /// `out`, after the routine returned), `Some(Some(stop))` a breakpoint or `__halt` came first.
     pub fn line_step(&mut self, s: &LineStep, budget: u32) -> Option<Option<Stop>> {
+        self.line_step_if(s, budget, &mut |_, _| true)
+    }
+
+    /// As `line_step`, but a breakpoint, watchpoint or condition ends the step only when `stops` says so. One that does not is
+    /// passed as if it were not there: the step still ends on the new line it may be on.
+    pub fn line_step_if(&mut self, s: &LineStep, budget: u32, stops: &mut dyn FnMut(&Self, &Stop) -> bool) -> Option<Option<Stop>> {
         if self.strict && !self.cpu.unmodelled.is_empty() {
             return Some(Some(Stop::Unmodelled));
         }
         let halt = self.syms.get("__halt").copied();
         for _ in 0..budget {
             let before = self.cpu.call_depth;
-            let was_asleep = self.cpu.asleep();
-            if let Some(stop) = self.step() {
+            let (was_asleep, from) = (self.cpu.asleep(), self.cpu.pc);
+            if let Some(stop) = self.step()
+                && stops(self, &stop)
+            {
                 return Some(Some(stop));
             }
             if self.strict && !self.cpu.unmodelled.is_empty() {
@@ -220,10 +228,15 @@ impl MachineDs {
             if was_asleep && self.cpu.asleep() {
                 continue;
             }
-            if self.breakpoints.contains(&pc) {
+            // the step that only wakes the part does not arrive anywhere: this address was looked at when it went to sleep
+            let arrived = !was_asleep || pc != from;
+            if arrived && self.breakpoints.contains(&pc) && stops(self, &Stop::Breakpoint(pc)) {
                 return Some(Some(Stop::Breakpoint(pc)));
             }
-            if let Some((index, value)) = self.debugger.cond_hit_at(pc, |a| self.cpu.peek(a)) {
+            if arrived
+                && let Some((index, value)) = self.debugger.cond_hit_at(pc, |a| self.cpu.peek(a))
+                && stops(self, &Stop::Condition { index, value })
+            {
                 return Some(Some(Stop::Condition { index, value }));
             }
             let d = self.cpu.call_depth;

@@ -294,7 +294,7 @@ fn make_var(v: &CofVar, name: String, declared: Option<&str>, scope: Option<usiz
     };
     if let Some(bit) = v.bit {
         let layout = Ty { bytes: 1, elem: 1, kind: Kind::Unsigned, array: false, name: "Bit".into(), form: Form::Bit { bit } };
-        return Var { name, addr: v.addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "Bit".into(), scope, param, rom: false, layout, frame: None, unit: 0, file_static: false };
+        return Var { name, addr: v.addr, bytes: 1, kind: Kind::Unsigned, elem: 1, array: false, ty: "Bit".into(), scope, param, rom: false, layout, frame: None, unit: 0, file_static: false, block: None };
     }
     let text = declared == Some("string");
     let layout = match v.array {
@@ -307,7 +307,7 @@ fn make_var(v: &CofVar, name: String, declared: Option<&str>, scope: Option<usiz
         }
         _ => scalar(elem, kind, tyname),
     };
-    Var { name, addr: v.addr, bytes: layout.bytes, kind: layout.kind.clone(), elem: layout.elem, array: layout.array, ty: layout.name.clone(), scope, param, rom: false, layout, frame: None, unit: 0, file_static: false }
+    Var { name, addr: v.addr, bytes: layout.bytes, kind: layout.kind.clone(), elem: layout.elem, array: layout.array, ty: layout.name.clone(), scope, param, rom: false, layout, frame: None, unit: 0, file_static: false, block: None }
 }
 
 impl DebugInfo {

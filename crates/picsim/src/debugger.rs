@@ -105,6 +105,9 @@ pub struct Debugger {
     pub watchpoints: Vec<u32>,
     /// Watches on some bits of a byte (`mask` has them set): a change in the other bits does not stop.
     pub bit_watch: Vec<(u32, u8)>,
+    /// Every watched byte the last instruction changed; the stop names the first. For a front end that has a condition of its
+    /// own on each watch.
+    pub changes: Vec<DataChange>,
     pub conditions: Vec<Condition>,
     pub signals: Vec<Signal>,
     pub samples: Vec<Sample>,
@@ -172,14 +175,16 @@ impl Debugger {
         self.watchpoints.iter().map(|&a| peek(a)).chain(self.bit_watch.iter().map(|&(a, m)| peek(a) & m)).collect()
     }
 
-    /// The first watched byte, or watched bits of a byte, that differs from `before` (as `snapshot` took it). For a bit watch
-    /// `before` and `after` are the byte with only the watched bits kept.
-    pub fn changed(&self, before: &[u8], peek: impl Fn(u32) -> u8) -> Option<DataChange> {
+    /// The first watched byte, or watched bits of a byte, that differs from `before` (as `snapshot` took it); `changes` gets
+    /// all of them. For a bit watch `before` and `after` are the byte with only the watched bits kept.
+    pub fn changed(&mut self, before: &[u8], peek: impl Fn(u32) -> u8) -> Option<DataChange> {
         let bytes = self.watchpoints.iter().map(|&a| (a, 0xFF));
-        bytes.chain(self.bit_watch.iter().copied()).zip(before).find_map(|((addr, mask), &before)| {
+        self.changes.clear();
+        self.changes.extend(bytes.chain(self.bit_watch.iter().copied()).zip(before).filter_map(|((addr, mask), &before)| {
             let after = peek(addr) & mask;
             (before != after).then_some(DataChange { addr, before, after })
-        })
+        }));
+        self.changes.first().cloned()
     }
 
     pub fn sample(&mut self, ns: u64, peek: impl Fn(u32) -> u8) {

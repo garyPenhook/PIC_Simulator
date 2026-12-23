@@ -52,33 +52,77 @@ the session stays stopped so you can inspect variables or restart. A firmware
 `__halt`; Pause stops it. Run control yields every 256 instructions so Pause and
 Disconnect remain responsive even for endless firmware loops.
 
+## Conditions, hit counts and log messages
+
+Right-click a breakpoint and choose **Edit Breakpoint**, or right-click the margin and choose **Add Conditional
+Breakpoint** or **Add Logpoint**.
+
+* **Expression**: the program stops only when it is true, for example `count > 10 && mode == IDLE`, `pt.x = 5 And ready`
+  or `PORTB.3 == 1`.
+* **Hit Count**: which times count. `5` or `>=5` stops the fifth time and every later one, as the `hit` box of `pic-sim`
+  does; `==5` only the fifth, `<=5` the first five, `<5` and `>5` likewise, `%5` every fifth. With a condition as well,
+  only the times it is true are counted. The count starts again at Restart, and when you change the breakpoint; setting
+  another breakpoint leaves it.
+* **Log Message**: prints in the Debug Console and does not stop. An expression in braces is replaced by its value, and
+  `,x` after it gives hex: `n is {n}, port {PORTB,x}`. Write `{{` and `}}` for the braces themselves. A condition or a
+  hit count limits which times print.
+
+A mistake, such as a name that does not exist, leaves the breakpoint unverified, and hovering over it shows the reason.
+A condition that cannot be computed when it is reached (a division by zero, an index past the end) stops the program and
+says why. A line step always ends on its line, whether or not the condition of a breakpoint there holds.
+
+An expression can use:
+
+* variables, members, elements and bits: `count`, `pt.x`, `sh.tag[i + 1]`, `flags.3`; the locals are those of the call
+  that was reached. `name@file.c` picks a variable by its source file;
+* registers and their fields: `PORTB`, `T1CON.ON`; `pc` and `cycles`, unless the program has a variable of that name,
+  which then goes first;
+* numbers `10`, `0x1F`, `$1F`, `0b101`, `1.5`, `'c'`, `true`, `false`, and the names of an enumeration;
+* the operators of C with their precedence (`+ - * / % << >> & | ^ ~ ! < <= > >= == != && ||` and parentheses), and the
+  BASIC words `And`, `Or`, `Not`, `Xor`, `Mod`, with `=` and `<>` to compare.
+
+Integers are computed exactly, without the wrap-around of the program's own types. A 4-byte `float` is compared in its own
+precision, so `f == 0.1` holds after `f = 0.1`. `Not` turns a comparison or a single bit (`Not PORTB.3`) into its opposite
+and inverts every bit of a larger number, as it does in the program: for a byte that is 0 or 1, write `ready = 0`. A pointer
+is its address; `*p` is not supported. Nothing is assigned or called.
+
+When a routine declares a name in several blocks (`for (int i ...)` twice), the block the breakpoint is in decides. XC8 does
+not record where a block ends, so for a name declared again inside its own block the breakpoint says that it cannot tell.
+
 ## Supported requests
 
 * Initialization, launch, configurationDone, threads, disconnect and terminate.
 * Source breakpoints (exact executable lines; replacement per source file),
-  instruction breakpoints (replacement as a set), loadedSources.
+  instruction breakpoints (replacement as a set), loadedSources. Both take a
+  condition, a hit count and a log message; see the next section.
 * Continue, pause, stepIn, next, stepOut, restart; instruction granularity for
   stepIn and next. With no source table these two fall back to instruction stepping.
 * Stack traces and scopes for live hardware-stack frames; globals, locals and
   parameters use the simulator's typed DWARF formatting and software-frame bases.
-* Evaluate a variable name, `pc` or `cycles`. Hover evaluation has no side effects.
-* setVariable on a scalar, enumeration, pointer or `Bit` variable while stopped: a number (decimal, or `0x` hex that may
+* A structure, union or array opens into its members or elements, in the Variables
+  view and in Watch, as deep as it goes. A long array is sent in the pieces the editor
+  asks for (`indexedVariables`, `start`, `count`).
+* Evaluate an expression (below), `pc` or `cycles`: Watch, hover and the Debug Console.
+  Evaluation has no side effects.
+* setVariable on a scalar, also one inside a structure or array, enumeration, pointer or `Bit` variable while stopped: a number (decimal, or `0x` hex that may
   use the whole width, so `0xFB` is an `SByte` -5), `true`/`false` for a Boolean or Bit, a `'c'` character, an enumerator
   name, or a decimal for a `Float`. A value that does not fit is refused. A `Bit` changes only its bit of the byte.
-  Arrays, strings and structures cannot be set; a `const` in program memory cannot either. A `Bit` is written as its whole
+  Arrays, strings and structures cannot be set as a whole, and bit-fields not at all; a `const` in program memory cannot
+  either. A `Bit` is written as its whole
   byte with the one bit changed, so on a port register it writes back what the byte reads, not what the latch holds.
 * Data breakpoints (dataBreakpointInfo, setDataBreakpoints; write access, replaced as a set): the program stops after the
-  instruction that changes the variable, whoever changes it (the CPU or a peripheral). A `Bit` variable watches only its
-  own bit, so another bit of the byte changing does not stop. The watch is on the address the variable has now, so it is
+  instruction that changes the variable, whoever changes it (the CPU or a peripheral). A member or an element can be
+  watched too. A `Bit` variable or a bit-field inside one byte watches only its own bits, so another bit of the byte
+  changing does not stop. A condition and a hit count work as below; the locals in a condition are those of the call you
+  set it in, at the addresses they have then. The watch is on the address the variable has now, so it is
   not offered for a variable that has no live frame or that crosses a PIC16 memory bank. The adapter owns the watch set:
   each setDataBreakpoints replaces it.
 
 Addresses use native PC units: bytes on PIC18, words on PIC16. Lines and columns
 are one-based and source paths are native filesystem paths. Optimized code can
 merge lines or inline calls; build with `-O0` to retain routine boundaries.
-Arrays and structures are formatted values rather than expandable variable trees.
 
-Conditional/hit/log breakpoints, arbitrary expressions, memory editing, disassembly requests and reverse execution are not advertised.
+Memory editing, disassembly requests and reverse execution are not advertised.
 Unsupported requests return failed responses; unsupported source breakpoints are
 unverified. The core still supports the GUI's editing/watchpoint/VCD features.
 
@@ -87,10 +131,11 @@ unverified. The core still supports the GUI's editing/watchpoint/VCD features.
 `cargo test -p picsim-cli --bin basil-sim-dap` checks framing and malformed input.
 `python3 tests/dap/run.py` compiles real `-g -O0` firmware and exercises complete
 PIC18 and PIC16 sessions, including breakpoints, stack frames, variables,
-step into/out, halt inspection, restart and pausing endless firmware. It needs
+step into/out, halt inspection, restart, pausing endless firmware, conditions, hit
+counts, log messages and arrays. It needs
 the sibling compiler's release binary; `--basil` and `--adapter` override paths.
 
 `tests/vscode/smoke.js` also exercises the launcher in the actual VS Code
 extension host on both cores. See `tests/vscode/README.md` for the isolated
 editor invocation. This covers extension activation and editor-managed launch,
-breakpoints, stack/variables, stepping, restart and disconnect.
+breakpoints, stack/variables, stepping, restart, a condition, a log message and disconnect.

@@ -14,9 +14,13 @@ exports.run = async function () {
         'adapterPath', path.join(root, 'target/release/basil-sim-dap'),
         vscode.ConfigurationTarget.Workspace);
     const events = [];
+    const set = [];
     const tracker = vscode.debug.registerDebugAdapterTrackerFactory('basil-sim', {
         createDebugAdapterTracker() {
-            return { onDidSendMessage(m) { if (m.type === 'event') events.push(m); } };
+            return { onDidSendMessage(m) {
+                if (m.type === 'event') events.push(m);
+                if (m.type === 'response' && m.command === 'setBreakpoints') set.push(m.body.breakpoints);
+            } };
         }
     });
     async function stopped() {
@@ -77,6 +81,28 @@ value = value + 1
             assert.strictEqual((await stopped()).reason, 'entry');
             await session.customRequest('next', { threadId: 1 });
             assert.strictEqual((await stopped()).reason, 'step');
+            // the editor hands conditions and log messages to the adapter only when it says it supports them
+            vscode.debug.removeBreakpoints([breakpoint]);
+            const at = l => new vscode.Location(vscode.Uri.file(source), new vscode.Position(l - 1, 0));
+            const conditional = [
+                new vscode.SourceBreakpoint(at(10), true, undefined, undefined, 'value is {value}'),
+                new vscode.SourceBreakpoint(at(11), true, 'value = 99'),
+                new vscode.SourceBreakpoint(at(7), true, 'value = 1')
+            ];
+            set.length = 0;
+            vscode.debug.addBreakpoints(conditional);
+            for (let n = 0; n < 200 && !set.some(b => b.length === 3); n++) await new Promise(resolve => setTimeout(resolve, 25));
+            assert(set.some(b => b.length === 3 && b.every(x => x.verified)), JSON.stringify(set));
+            await session.customRequest('restart');
+            assert.strictEqual((await stopped()).reason, 'entry');
+            await session.customRequest('continue', { threadId: 1 });
+            assert.strictEqual((await stopped()).reason, 'breakpoint');
+            assert.strictEqual((await session.customRequest('stackTrace', { threadId: 1 })).stackFrames[0].line, 7);
+            const printed = events.filter(m => m.event === 'output').map(m => m.body.output);
+            assert.deepStrictEqual(printed, ['value is 1\n']);
+            await session.customRequest('continue', { threadId: 1 });
+            assert.strictEqual((await stopped()).reason, 'pause', 'the condition on line 11 does not hold: on to the halt');
+            vscode.debug.removeBreakpoints(conditional);
             const ended = new Promise(resolve => {
                 const subscription = vscode.debug.onDidTerminateDebugSession(s => {
                     if (s.id === session.id) { subscription.dispose(); resolve(); }
@@ -85,7 +111,7 @@ value = value + 1
             await vscode.debug.stopDebugging(session);
             await Promise.race([ended, new Promise((_, reject) => setTimeout(() => reject(new Error('Disconnect timed out')), 15000))]);
             vscode.debug.removeBreakpoints([breakpoint]);
-            console.log(`PASS VS Code host ${part}: launch, breakpoint, stack, variables, stepping, restart, disconnect`);
+            console.log(`PASS VS Code host ${part}: launch, breakpoint, stack, variables, stepping, restart, conditions, log message, disconnect`);
             fs.appendFileSync(path.join(directory, 'smoke-results.log'), `PASS ${part}\n`);
         }
     } finally {

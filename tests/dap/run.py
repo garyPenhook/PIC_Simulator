@@ -61,6 +61,57 @@ class Client:
                 self.p.wait()
 
 
+def conditions(binary, basil, part, d, head):
+    """Conditional and hit-count breakpoints, log messages, and an array that opens in the editor."""
+    src = d / 'cond.bas'
+    text = head + '''Dim n As Byte
+Dim total As Word
+Dim last(4) As Byte
+For n = 1 To 20
+    total = total + n
+    last(n And 3) = n
+Next
+'''
+    src.write_text(text)
+    line = text.splitlines().index('    total = total + n') + 1
+    subprocess.run([str(basil), '-g', '-O0', '--keep-vars', str(src), '-o', str(d/'cond.hex')], check=True, capture_output=True)
+    c = Client(binary)
+    try:
+        caps = c.request('initialize', {'adapterID':'picsim'})
+        for name in ['supportsConditionalBreakpoints', 'supportsHitConditionalBreakpoints', 'supportsLogPoints']:
+            assert caps[name], name
+        c.request('launch', {'program':str(d/'cond.hex'), 'device':part})
+        c.event('initialized')
+        def set_bps(*bps):
+            return c.request('setBreakpoints', {'source':{'path':str(src)}, 'breakpoints':[dict(line=line, **b) for b in bps]})['breakpoints']
+        def go():
+            c.request('continue', {'threadId':1})
+            return c.event('stopped')
+        def value(expression):
+            return c.request('evaluate', {'expression':expression, 'frameId':1})
+        bad = set_bps({'condition':'nosuch = 1'}, {'hitCondition':'soon'})
+        assert not any(b['verified'] for b in bad) and 'nosuch' in bad[0]['message'], bad
+        ok = set_bps({'condition':'n = 7 And total > 20'}, {'condition':'n Mod 5 = 0', 'logMessage':'n={n} total={total}'})
+        assert all(b['verified'] for b in ok), ok
+        c.request('configurationDone')
+        c.event('stopped')
+        assert go()['reason'] == 'breakpoint'
+        assert value('n')['result'].split()[0] == '7'
+        printed = c.event('output')
+        assert printed['output'] == 'n=5 total=10\n' and printed['line'] == line, printed
+        set_bps({'hitCondition':'3'})
+        go()
+        assert value('n')['result'].split()[0] == '10', 'the third time from here'
+        array = value('last')
+        assert array['indexedVariables'] == 4, array
+        got = c.request('variables', {'variablesReference':array['variablesReference'], 'filter':'indexed', 'start':0, 'count':4})['variables']
+        assert [v['value'].split()[0] for v in got] == ['8', '9', '6', '7'], got
+        c.request('setVariable', {'variablesReference':array['variablesReference'], 'name':got[2]['name'], 'value':'200'})
+        assert value(got[2]['evaluateName'])['result'].split()[0] == '200'
+    finally:
+        c.close()
+
+
 def run(binary, basil, part):
     with tempfile.TemporaryDirectory(prefix='picsim-dap-') as directory:
         d = Path(directory)
@@ -102,7 +153,8 @@ value = value + 1
             variables = c.request('variables', {'variablesReference':scopes[1]['variablesReference']})['variables']
             assert any(v['value'].split()[0]=='1' for v in variables), variables
             assert c.request('evaluate', {'expression':'value'})['result'].split()[0] == '1'
-            c.request('evaluate', {'expression':'value + 1'}, success=False)
+            assert c.request('evaluate', {'expression':'value + 1'})['result'].split()[0] == '2'
+            c.request('evaluate', {'expression':'nosuch + 1'}, success=False)
             c.request('stepIn', {'threadId':1})
             c.event('stopped')
             frames = c.request('stackTrace', {'threadId':1})['stackFrames']
@@ -136,6 +188,7 @@ value = value + 1
 
         finally:
             c.close()
+        conditions(binary, basil, part, d, text[:text.index('Dim value')])
         # A program that never halts must still respond to pause and disconnect.
         text = text[:text.index('Dim value')] + 'While True\nWend\n'
         src.write_text(text)
@@ -150,7 +203,7 @@ value = value + 1
             assert c.event('stopped')['reason']=='pause'
         finally:
             c.close()
-        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, restart, pause')
+        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, restart, pause, conditions, log messages, arrays')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)

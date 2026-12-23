@@ -15,6 +15,8 @@ pub enum Kind {
     Signed,
     Bool,
     Char,
+    /// A `char` that is signed.
+    SignedChar,
     Float,
     /// The Microchip variation of IEEE 754 single precision (AN575) that another PIC BASIC compiler uses: the exponent byte
     /// is at the lowest address, then the sign bit with the top of the fraction, then the rest of the 23-bit fraction.
@@ -51,6 +53,28 @@ pub struct Var {
     /// A global declared `static` (no `DW_AT_external`): it belongs to its unit, and another unit may have one of the same
     /// name (`DebugInfo::global`). False for parameters and locals.
     pub file_static: bool,
+    /// For a local declared in an inner block of its routine (`for (int i ...)`): the block.
+    pub block: Option<Block>,
+}
+
+/// The program addresses `[low, high)` of a block inside a routine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    pub low: u32,
+    pub high: u32,
+    /// `high` is where the block ends. XC8 gives the start of each block but not its end (4.00 writes an address inside it, or
+    /// the start again): `high` is then where the next block beside it starts, or the block around it ends.
+    pub exact: bool,
+}
+
+/// What a name means as a local of a routine (`DebugInfo::local`).
+#[derive(Clone, Copy, Debug)]
+pub enum Local<'a> {
+    None,
+    One(&'a Var),
+    /// Several blocks declare it, and which one is meant cannot be told: the address is in none of them, or the end of a block
+    /// inside another is not known.
+    Unsure,
 }
 
 /// A routine's program-address range `[low, high)`: byte addresses on a PIC18 part, word addresses on a PIC16 (the units of the PC).
@@ -174,12 +198,37 @@ impl DebugInfo {
             let mut xcdsc = false;
             let mut cur_func: Option<usize> = None;
             let mut func_depth = 0isize;
+            // the blocks of this unit: (depth, the one around it, routine, addresses), and the variables declared in them
+            let mut blocks: Vec<(isize, Option<usize>, usize, Block)> = Vec::new();
+            let mut in_block: Vec<(usize, usize)> = Vec::new();
+            let mut open_blocks: Vec<usize> = Vec::new();
             while let Some(e) = entries.next_dfs().map_err(|e| e.to_string())? {
                 let depth = e.depth();
                 if depth <= func_depth && cur_func.is_some() {
                     cur_func = None;
                 }
+                while open_blocks.last().is_some_and(|&b| depth <= blocks[b].0) {
+                    open_blocks.pop();
+                }
                 match e.tag() {
+                    gimli::DW_TAG_lexical_block if ours => {
+                        if let Some(f) = cur_func {
+                            let (mut low, mut high) = (u32::MAX, 0);
+                            if let Ok(mut ranges) = dwarf.die_ranges(&unit, e) {
+                                while let Ok(Some(r)) = ranges.next() {
+                                    (low, high) = (low.min(r.begin as u32), high.max(r.end as u32));
+                                }
+                            }
+                            // a range without a length, as XC8 writes, is no range to `die_ranges`
+                            if let Some(AttributeValue::Addr(l)) = e.attr_value(gimli::DW_AT_low_pc) {
+                                low = l as u32;
+                            }
+                            if low != u32::MAX {
+                                blocks.push((depth, open_blocks.last().copied(), f, Block { low, high, exact: !xc8 }));
+                                open_blocks.push(blocks.len() - 1);
+                            }
+                        }
+                    }
                     gimli::DW_TAG_compile_unit => {
                         let text = |at: gimli::DwAt| e.attr_value(at).and_then(|v| dwarf.attr_string(&unit, v).ok()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                         let producer = text(gimli::DW_AT_producer);
@@ -247,10 +296,24 @@ impl DebugInfo {
                         let scope = if e.tag() == gimli::DW_TAG_formal_parameter || cur_func.is_some() { cur_func } else { None };
                         // A global without DW_AT_external is `static` to its file (XC8 writes the attribute for the others).
                         let file_static = (xc8 || xcdsc) && scope.is_none() && !matches!(e.attr_value(gimli::DW_AT_external), Some(AttributeValue::Flag(true)));
-                        info.vars.push(Var { rom, name, addr, bytes: ty.bytes, kind: ty.kind.clone(), elem: ty.elem, array: ty.array, ty: ty.name.clone(), layout: ty.clone(), scope, param: e.tag() == gimli::DW_TAG_formal_parameter, frame, unit: info.units.len().saturating_sub(1), file_static });
+                        info.vars.push(Var { rom, name, addr, bytes: ty.bytes, kind: ty.kind.clone(), elem: ty.elem, array: ty.array, ty: ty.name.clone(), layout: ty.clone(), scope, param: e.tag() == gimli::DW_TAG_formal_parameter, frame, unit: info.units.len().saturating_sub(1), file_static, block: None });
+                        if let (Some(&b), Some(_)) = (open_blocks.last(), scope) {
+                            in_block.push((info.vars.len() - 1, b));
+                        }
                     }
                     _ => {}
                 }
+            }
+            for b in 0..blocks.len() {
+                let (_, around, f, Block { low, exact, .. }) = blocks[b];
+                if !exact {
+                    let beside = blocks.iter().filter(|o| (o.1, o.2) == (around, f) && o.3.low > low).map(|o| o.3.low).min();
+                    // the block around it comes before it in the list, so its end is already right
+                    blocks[b].3.high = beside.unwrap_or(around.map_or(info.funcs[f].high, |a| blocks[a].3.high));
+                }
+            }
+            for (v, b) in in_block {
+                info.vars[v].block = Some(blocks[b].3);
             }
         }
         Ok(info)
@@ -343,6 +406,28 @@ impl DebugInfo {
     /// The source file of compile unit `u`, without its folder.
     pub fn unit_file(&self, u: usize) -> &str {
         self.units.get(u).map_or("", |n| n.rsplit(['/', '\\']).next().unwrap_or(n))
+    }
+
+    /// The parameter or local of routine `func` whose name `same` accepts, as the code at `pc` sees it: of several blocks that
+    /// declare one, the innermost that holds `pc`. A name declared once is found from everywhere in the routine.
+    pub fn local(&self, func: Option<usize>, pc: Option<u32>, same: &dyn Fn(&str) -> bool) -> Local<'_> {
+        let all: Vec<&Var> = self.vars.iter().filter(|v| v.scope.is_some() && v.scope == func && same(&v.name)).collect();
+        if all.len() < 2 {
+            return all.first().map_or(Local::None, |v| Local::One(v));
+        }
+        let Some(pc) = pc else { return Local::Unsure };
+        let mut here: Vec<&Var> = all.into_iter().filter(|v| v.block.is_none_or(|b| (b.low..b.high).contains(&pc))).collect();
+        here.sort_by_key(|v| v.block.map_or(u32::MAX, |b| b.high - b.low));
+        match here[..] {
+            [v] => Local::One(v),
+            [v, w, ..] if v.block.is_some_and(|b| b.exact) && v.block != w.block => Local::One(v),
+            _ => Local::Unsure,
+        }
+    }
+
+    /// How an expression names the global `v` whatever else has its name: `(count@util.c)`.
+    pub fn full_name(&self, v: &Var) -> String {
+        format!("({}@{})", v.name, self.unit_file(v.unit))
     }
 
     /// How to name variable `v` where its name alone is ambiguous: a global that another global shares its name with (a
@@ -648,12 +733,18 @@ fn describe(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, at: gimli::U
                 2 => Kind::Bool,
                 4 => Kind::Float,
                 5 => Kind::Signed,
-                6 | 8 => Kind::Char, // signed_char (C `char`), unsigned_char
+                6 => Kind::SignedChar, // C `char` where it is signed (XC-DSC)
+                8 => Kind::Char,
                 _ => Kind::Unsigned,
             };
             let name = attr_name(dwarf, unit, &e).unwrap_or_default();
-            // C `unsigned char` (`uint8_t`) is a small number or a byte array far more often than text; plain `char` stays text.
-            let kind = if name == "unsigned char" { Kind::Unsigned } else { kind };
+            // C `unsigned char` (`uint8_t`) and `signed char` (`int8_t`) are small numbers or byte arrays far more often than text;
+            // plain `char` stays text.
+            let kind = match name.as_str() {
+                "unsigned char" => Kind::Unsigned,
+                "signed char" => Kind::Signed,
+                _ => kind,
+            };
             Some(Ty { bytes: size, elem: size, kind, array: false, name, form: Form::Scalar })
         }
         gimli::DW_TAG_array_type => {
@@ -661,13 +752,25 @@ fn describe(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, at: gimli::U
             let el = describe(dwarf, unit, t, open)?;
             let mut tree = unit.entries_at_offset(at).ok()?;
             tree.next_dfs().ok()?; // the array itself
-            // The first child is the subrange holding the last index.
-            let count = match tree.next_dfs().ok()? {
-                Some(c) if c.tag() == gimli::DW_TAG_subrange_type => c.attr_value(gimli::DW_AT_upper_bound)?.udata_value()? as u32 + 1,
-                _ => return None,
-            };
-            let name = format!("{}[{count}]", el.name);
-            Some(Ty { bytes: el.bytes.saturating_mul(count), elem: el.bytes, kind: el.kind.clone(), array: true, name, form: Form::Array { of: Box::new(el), count } })
+            // The children are the subranges, one for each dimension, each holding its last index: `int m[3][4]` has 2 and 3,
+            // and is an array of 3 arrays of 4.
+            let mut counts = Vec::new();
+            while let Some(c) = tree.next_dfs().ok()? {
+                if c.depth() <= 0 {
+                    break;
+                }
+                if c.tag() == gimli::DW_TAG_subrange_type {
+                    counts.push((c.attr_value(gimli::DW_AT_upper_bound)?.udata_value()? as u32).checked_add(1)?);
+                }
+            }
+            let base = el.name.clone();
+            let (mut ty, mut dims) = (el, String::new());
+            for &count in counts.iter().rev() {
+                dims = format!("[{count}]{dims}");
+                let (bytes, elem, kind) = (ty.bytes.saturating_mul(count), ty.bytes, ty.kind.clone());
+                ty = Ty { bytes, elem, kind, array: true, name: format!("{base}{dims}"), form: Form::Array { of: Box::new(ty), count } };
+            }
+            ty.array.then_some(ty)
         }
         gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type => {
             let union = e.tag() == gimli::DW_TAG_union_type;
@@ -721,7 +824,17 @@ fn describe(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, at: gimli::U
                     names.push((v, attr_name(dwarf, unit, c).unwrap_or_default()));
                 }
             }
-            Some(Ty { bytes, elem: bytes, kind: Kind::Unsigned, array: false, name, form: Form::Enum(names) })
+            // One that does not fit the type's bytes is negative, however wide it is written (XC8: -1 as FFFFFFFFh in an
+            // enumeration of one byte): the type is signed, and every value is read at its size.
+            let bits = 8 * bytes.clamp(1, 8);
+            let signed = bits < 64 && names.iter().any(|(v, _)| *v < 0 || *v >> bits != 0);
+            if signed {
+                for (v, _) in &mut names {
+                    *v = *v << (64 - bits) >> (64 - bits);
+                }
+            }
+            let kind = if signed { Kind::Signed } else { Kind::Unsigned };
+            Some(Ty { bytes, elem: bytes, kind, array: false, name, form: Form::Enum(names) })
         }
         gimli::DW_TAG_pointer_type => {
             let bytes = e.attr_value(gimli::DW_AT_byte_size).and_then(|v| v.udata_value()).unwrap_or(2) as u32;
@@ -803,6 +916,167 @@ impl Var {
     }
 }
 
+/// Where a variable or a part of one is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    At(u32),
+    /// This far from the frame base of the call it belongs to (`Var::frame`).
+    Frame(i32),
+}
+
+impl Place {
+    fn plus(self, n: u32) -> Place {
+        match self {
+            Place::At(a) => Place::At(a.saturating_add(n)),
+            Place::Frame(o) => Place::Frame(o.saturating_add_unsigned(n)),
+        }
+    }
+
+    /// The address, with the frame base of the call when that is known.
+    pub fn address(self, base: Option<u32>) -> Option<u32> {
+        match self {
+            Place::At(a) => Some(a),
+            Place::Frame(off) => base.and_then(|b| u32::try_from(i64::from(b) + i64::from(off)).ok()),
+        }
+    }
+}
+
+/// A variable, a member or element of one, or a register: what an expression names and a line of a variable tree shows.
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// How an expression reaches it: `pts[1].y`.
+    pub name: String,
+    pub place: Place,
+    /// `place` is in program memory.
+    pub rom: bool,
+    pub ty: Ty,
+    /// `(lowest bit, width)` of a bit-field within its bytes.
+    pub bits: Option<(u32, u32)>,
+    /// A special function register.
+    pub sfr: bool,
+}
+
+/// Two items are the same when they are the same bytes (or bits) under the same name.
+impl PartialEq for Item {
+    fn eq(&self, o: &Item) -> bool {
+        (&self.name, self.place, self.rom, self.ty.bytes, self.bits) == (&o.name, o.place, o.rom, o.ty.bytes, o.bits)
+    }
+}
+
+/// The low `bits` bits of `u` as a number, in two's complement when `signed`.
+fn whole(u: u64, bits: u32, signed: bool) -> i128 {
+    let u = if bits >= 64 { u } else { u & ((1 << bits) - 1) };
+    if signed && bits > 0 && u >> (bits - 1) & 1 == 1 { i128::from(u) - (1i128 << bits) } else { i128::from(u) }
+}
+
+impl Item {
+    pub fn new(name: String, place: Place, rom: bool, ty: Ty) -> Item {
+        Item { name, place, rom, ty, bits: None, sfr: false }
+    }
+
+    /// How many lines the item opens into in a variable tree: the members of a structure, the elements of an array.
+    pub fn parts(&self) -> usize {
+        match &self.ty.form {
+            Form::Struct { members, .. } if self.bits.is_none() => members.len(),
+            Form::Array { count, .. } => *count as usize,
+            _ => 0,
+        }
+    }
+
+    /// Part `n` and its label in the tree (`y`, `[1]`; `(struct)` for a structure inside this one that has no name).
+    pub fn part(&self, n: usize) -> Option<(String, Item)> {
+        match &self.ty.form {
+            Form::Struct { members, .. } => members.get(n).map(|m| {
+                let label = match m.name.as_str() {
+                    "" => format!("({})", m.ty.name),
+                    n => n.to_string(),
+                };
+                (label, self.of_member(m, 0))
+            }),
+            Form::Array { .. } => self.element(u32::try_from(n).ok()?).map(|i| (format!("[{n}]"), i)),
+            _ => None,
+        }
+    }
+
+    /// Member `m` of a structure `inner` bytes into this one. One without a name goes by the name of this item: its own members
+    /// are reached as if they were this item's.
+    fn of_member(&self, m: &Member, inner: u32) -> Item {
+        let name = if m.name.is_empty() { self.name.clone() } else { format!("{}.{}", self.name, m.name) };
+        Item { name, place: self.place.plus(inner + m.offset), rom: self.rom, ty: m.ty.clone(), bits: m.bits, sfr: false }
+    }
+
+    /// The member `name` of a structure: the one spelled so, else one that differs in case only.
+    pub fn member(&self, name: &str) -> Option<Item> {
+        let (off, m) = self.ty.find_member(&|n| n == name).or_else(|| self.ty.find_member(&|n| n.eq_ignore_ascii_case(name)))?;
+        Some(self.of_member(m, off))
+    }
+
+    pub fn element(&self, n: u32) -> Option<Item> {
+        let Form::Array { of, count } = &self.ty.form else { return None };
+        (n < *count).then(|| Item::new(format!("{}[{n}]", self.name), self.place.plus(n * of.bytes), self.rom, (**of).clone()))
+    }
+
+    /// The number `raw`, the item's bytes, holds; `None` for a structure or an array, which is not one number.
+    pub fn value(&self, raw: &[u8]) -> Option<crate::expr::Value> {
+        use crate::expr::Value;
+        if raw.is_empty() || raw.len() > 8 {
+            return None;
+        }
+        let u: u64 = raw.iter().rev().fold(0, |x, y| x << 8 | u64::from(*y));
+        let signed = matches!(self.ty.kind, Kind::Signed | Kind::SignedChar);
+        if let Some((lsb, width)) = self.bits {
+            return match width {
+                1 if !signed && lsb < 64 => Some(Value::Bit(u >> lsb & 1 != 0)),
+                1..=64 if lsb < 64 => Some(Value::Int(whole(u >> lsb, width, signed))),
+                _ => None,
+            };
+        }
+        let bits = 8 * raw.len() as u32;
+        match &self.ty.form {
+            Form::Bit { bit } => Some(Value::Bit(u >> (bit & 7) & 1 != 0)),
+            Form::Scalar => Some(match self.ty.kind {
+                Kind::Bool => Value::Bool(u != 0),
+                Kind::Float if raw.len() == 8 => Value::Float(f64::from_bits(u)),
+                Kind::Float if raw.len() == 4 => Value::Single(f32::from_bits(u as u32)),
+                Kind::FloatMchp if raw.len() == 4 => Value::Single(from_mchp(u)),
+                Kind::Float | Kind::FloatMchp => return None,
+                Kind::Signed | Kind::SignedChar | Kind::Unsigned | Kind::Char => Value::Int(whole(u, bits, signed)),
+            }),
+            Form::Enum(_) | Form::Pointer { .. } | Form::FuncPtr | Form::BackPtr { .. } => Some(Value::Int(whole(u, bits, signed))),
+            Form::Array { .. } | Form::Struct { .. } => None,
+        }
+    }
+}
+
+impl Var {
+    pub fn item(&self) -> Item {
+        Item::new(self.name.clone(), self.frame.map_or(Place::At(self.addr), Place::Frame), self.rom, self.layout.clone())
+    }
+}
+
+impl DebugInfo {
+    /// The value of `item` as text, as `Var::show_framed` shows a whole variable (`mem` is `data_view`, `rom` is `rom_image`).
+    pub fn show_item(&self, item: &Item, mem: &[u8], rom: &[u8], base: Option<u32>) -> String {
+        let Some(a) = item.place.address(base) else { return "(no frame here)".into() };
+        let ctx = Ctx { data: mem, funcs: &self.funcs, structs: Some(&self.structs), rom, near_base: self.near_base };
+        let from = if item.rom { rom } else { mem };
+        match item.bits {
+            Some(_) => match from.get(a as usize..(a as usize).saturating_add(item.ty.bytes as usize)).and_then(|raw| item.value(raw)) {
+                Some(v) => v.to_string(),
+                None => "(outside RAM)".into(),
+            },
+            None => item.ty.show_in(from, a, 1, &ctx),
+        }
+    }
+}
+
+/// An IEEE 754 number from the four bytes of the Microchip variation (`Kind::FloatMchp`), read as a little-endian word:
+/// exponent, then the sign bit with the top 7 fraction bits, then two more fraction bytes (AN575 order, lowest address
+/// first). IEEE 754 has the sign first and the exponent's last bit in front of the fraction.
+fn from_mchp(u: u64) -> f32 {
+    f32::from_bits((((u >> 15) & 1) as u32) << 31 | ((u & 0xFF) as u32) << 23 | ((((u >> 8) & 0x7F) as u32) << 16) | ((((u >> 16) & 0xFF) as u32) << 8) | ((u >> 24) & 0xFF) as u32)
+}
+
 /// A number as typed: decimal or `0x` hex (the flag), with an optional sign.
 fn parse_int(text: &str) -> Option<(i128, bool)> {
     let t = text.trim();
@@ -851,7 +1125,7 @@ impl Ty {
                     Some((v, _)) => i128::from(*v),
                     None => parse_int(text).map(|(v, _)| v).ok_or_else(|| format!("{text} is not a number or enumerator"))?,
                 },
-                _ if self.kind == Kind::Char && text.len() == 3 && text.starts_with('\'') && text.ends_with('\'') => i128::from(text.as_bytes()[1]),
+                _ if matches!(self.kind, Kind::Char | Kind::SignedChar) && text.len() == 3 && text.starts_with('\'') && text.ends_with('\'') => i128::from(text.as_bytes()[1]),
                 _ => {
                     let (v, h) = parse_int(text).ok_or_else(|| format!("{text} is not a whole number"))?;
                     hex = h;
@@ -860,7 +1134,7 @@ impl Ty {
             };
             let bits = 8 * size as u32;
             // A hex literal may use the whole width (0xFB for an SByte); a decimal one must be in the signed range.
-            let (lo, hi) = if self.kind == Kind::Signed { (-(1i128 << (bits - 1)), if hex { (1i128 << bits) - 1 } else { (1i128 << (bits - 1)) - 1 }) } else { (0, (1i128 << bits) - 1) };
+            let (lo, hi) = if matches!(self.kind, Kind::Signed | Kind::SignedChar) { (-(1i128 << (bits - 1)), if hex { (1i128 << bits) - 1 } else { (1i128 << (bits - 1)) - 1 }) } else { (0, (1i128 << bits) - 1) };
             let (lo, hi) = if self.kind == Kind::Bool { (0, 1) } else { (lo, hi) };
             if v < lo || v > hi {
                 return Err(format!("{v} does not fit {} byte{} ({name})", size, if size == 1 { "" } else { "s" }));
@@ -888,6 +1162,21 @@ impl Ty {
         }
     }
 
+    /// An unsigned whole number of `bytes` bytes, as a register is.
+    pub fn unsigned(bytes: u32) -> Ty {
+        Ty { bytes, elem: bytes, kind: Kind::Unsigned, array: false, name: "register".into(), form: Form::Scalar }
+    }
+
+    /// The member whose name `same` accepts, with the offset of the structure it is in: 0 for this one, else that of a structure
+    /// or union without a name inside it, whose members C reaches as if they were this one's.
+    fn find_member(&self, same: &dyn Fn(&str) -> bool) -> Option<(u32, &Member)> {
+        let Form::Struct { members, .. } = &self.form else { return None };
+        let inside = |m: &'_ Member| m.name.is_empty() && m.bits.is_none();
+        members.iter().find(|m| !m.name.is_empty() && same(&m.name)).map(|m| (0, m)).or_else(|| {
+            members.iter().filter(|m| inside(m)).find_map(|m| m.ty.find_member(same).map(|(off, x)| (m.offset + off, x)))
+        })
+    }
+
     /// Follow `.member` and `[index]` steps; returns the byte offset from the start of `self` and the type reached.
     pub fn resolve(&self, mut path: &str) -> Option<(u32, &Ty)> {
         let (mut off, mut ty) = (0, self);
@@ -895,9 +1184,8 @@ impl Ty {
         while !path.is_empty() {
             if let Some(rest) = path.strip_prefix('.') {
                 let end = rest.find(['.', '[']).unwrap_or(rest.len());
-                let Form::Struct { members, .. } = &ty.form else { return None };
-                let m = members.iter().find(|m| m.name == rest[..end].trim() && m.bits.is_none())?;
-                off += m.offset;
+                let (inner, m) = ty.find_member(&|n| n == rest[..end].trim()).filter(|(_, m)| m.bits.is_none())?;
+                off += inner + m.offset;
                 ty = &m.ty;
                 path = &rest[end..];
             } else if let Some(rest) = path.strip_prefix('[') {
@@ -925,7 +1213,7 @@ impl Ty {
             Form::Scalar => scalar(&self.kind, raw),
             Form::Bit { bit } => (raw[0] >> (bit & 7) & 1).to_string(),
             Form::Array { of, count } => {
-                if of.kind == Kind::Char && matches!(of.form, Form::Scalar) {
+                if matches!(of.kind, Kind::Char | Kind::SignedChar) && matches!(of.form, Form::Scalar) {
                     // A string: up to the first NUL.
                     let s: String = raw.iter().take_while(|b| **b != 0).map(|b| if (32..127).contains(b) { *b as char } else { '.' }).collect();
                     return format!("\"{s}\"");
@@ -934,14 +1222,21 @@ impl Ty {
                 format!("{{{}{}}}", items.join(", "), if *count > 16 { ", ..." } else { "" })
             }
             Form::Struct { members, .. } => {
-                let items: Vec<String> = members.iter().map(|m| format!("{} = {}", m.name, m.show(mem, addr, deref, ctx))).collect();
+                let items: Vec<String> = members
+                    .iter()
+                    .map(|m| match (m.name.as_str(), m.show(mem, addr, deref, ctx)) {
+                        ("", v) => v,
+                        (n, v) => format!("{n} = {v}"),
+                    })
+                    .collect();
                 format!("{{{}}}", items.join(", "))
             }
             Form::Enum(names) => {
                 let u: u64 = raw.iter().rev().fold(0, |x, y| x << 8 | u64::from(*y));
-                match names.iter().find(|(v, _)| *v as u64 == u) {
-                    Some((_, n)) => format!("{n} ({u})"),
-                    None => format!("{u}"),
+                let v = whole(u, 8 * raw.len().min(8) as u32, self.kind == Kind::Signed);
+                match names.iter().find(|(w, _)| i128::from(*w) == v) {
+                    Some((_, n)) => format!("{n} ({v})"),
+                    None => format!("{v}"),
                 }
             }
             Form::FuncPtr => {
@@ -997,7 +1292,7 @@ impl Member {
                 let Some(raw) = mem.get(at as usize..(at as usize).saturating_add(self.ty.bytes as usize)) else { return "(outside RAM)".into() };
                 let u: u64 = raw.iter().rev().fold(0, |x, y| x << 8 | u64::from(*y));
                 let v = (u >> lsb) & ((1u64 << width) - 1);
-                if self.ty.kind == Kind::Signed && v >> (width - 1) & 1 == 1 { format!("{}", v as i64 - (1i64 << width)) } else { format!("{v}") }
+                if matches!(self.ty.kind, Kind::Signed | Kind::SignedChar) && v >> (width - 1) & 1 == 1 { format!("{}", v as i64 - (1i64 << width)) } else { format!("{v}") }
             }
             _ => self.ty.show_in(mem, at, deref, ctx),
         }
@@ -1009,14 +1304,9 @@ fn scalar(kind: &Kind, b: &[u8]) -> String {
     let bits = 8 * b.len() as u32;
     match kind {
         Kind::Bool => (u != 0).to_string(),
-        Kind::Char => format!("'{}' ({u})", if (32..127).contains(&(u as u8)) { u as u8 as char } else { '.' }),
+        Kind::Char | Kind::SignedChar => format!("'{}' ({})", if (32..127).contains(&(u as u8)) { u as u8 as char } else { '.' }, whole(u, bits.min(64), *kind == Kind::SignedChar)),
         Kind::Float if b.len() == 4 => format!("{} (0x{u:08X})", f32::from_bits(u as u32)),
-        Kind::FloatMchp if b.len() == 4 => {
-            // In memory: exponent, then the sign bit with the top 7 fraction bits, then two more fraction bytes (AN575 order, lowest
-            // address first). IEEE 754 has the sign first and the exponent's last bit in front of the fraction.
-            let ieee = (((u >> 15) & 1) as u32) << 31 | ((u & 0xFF) as u32) << 23 | ((((u >> 8) & 0x7F) as u32) << 16) | ((((u >> 16) & 0xFF) as u32) << 8) | ((u >> 24) & 0xFF) as u32;
-            format!("{} (0x{u:08X})", f32::from_bits(ieee))
-        }
+        Kind::FloatMchp if b.len() == 4 => format!("{} (0x{u:08X})", from_mchp(u)),
         Kind::Signed if bits == 64 => format!("{} (0x{u:016X})", u as i64),
         Kind::Signed if bits < 64 => format!("{} (0x{u:0w$X})", ((u << (64 - bits)) as i64) >> (64 - bits), w = b.len() * 2),
         _ => format!("{u} (0x{u:0w$X})", w = b.len() * 2),

@@ -59,6 +59,8 @@ struct PinState {
     od: u8,
     uart: [u8; 2],
     inverted: u8,
+    /// The pins a modelled peripheral drives through RxyPPS (the others show LATx).
+    periph: u8,
 }
 
 /// Timer0 (DS40002343F ch.22 p.244-249; same behaviour as the PIC18 model in `periph.rs`): Fosc/4 clock only.
@@ -280,8 +282,9 @@ pub struct Pic16 {
     /// which register of which one it is (index, sub-code `mssp::BUF` ..). `i2c_log` is what the hosts put on the bus.
     mssps: Vec<Mssp>,
     mssp_reg: Vec<Option<(u8, u8)>>,
-    i2c_log: Log<(u8, u64, I2cEv)>,
-    spi_log: Log<(u8, u64, u8)>,
+    pub i2c_log: Log<(u8, u64, I2cEv)>,
+    /// What the SPI hosts sent: (MSSP number, cycle, byte).
+    pub spi_log: Log<(u8, u64, u8)>,
     /// Per MSSP: (number, SSPxCLKPPS, SSPxDATPPS, SCL1 and SDA1 output codes of RxyPPS); `None` codes when the family's
     /// table is not known to the simulator.
     i2c_pps: Vec<(u8, usize, usize, Option<(u8, u8)>)>,
@@ -310,6 +313,11 @@ pub struct Pic16 {
     pin_history: Vec<VecDeque<(u64, PinState)>>,
     uart_pins: Vec<(Option<usize>, u8)>,
     uart_scan: u64,
+    /// Changes of the pins a peripheral drives through RxyPPS: (time in Fosc ticks, 4 to the instruction cycle, port letter,
+    /// pin, level), as on the PIC18 but to the cycle. The MSSP's lines are not among them: its waveforms are not on the pins.
+    pub pin_log: Log<(u64, u8, u8, bool)>,
+    /// The cycle up to which `log_tx_edges` has looked.
+    tx_edges: u64,
     /// PPSLOCK, how far the 55h, AAh sequence has got (0 none, 1 after 55h, 2 after AAh), and which addresses are PPS
     /// selection registers (xxxPPS, RxyPPS): writes to them are ignored while PPSLOCKED is set.
     pps_lock: Option<usize>,
@@ -550,6 +558,8 @@ impl Pic16 {
             pin_history: Vec::new(),
             uart_pins: Vec::new(),
             uart_scan: 0,
+            pin_log: Log::new(),
+            tx_edges: 0,
             pps_lock: None,
             pps_seq: 0,
             pps_reg: vec![false; MEM],
@@ -1484,7 +1494,7 @@ impl Pic16 {
         let m = self.mclr_pin.filter(|&(k, _)| k == i).map_or(0, |(_, m)| m);
         let mut high = self.mem[p.lat];
         let mut uart = [0; 2];
-        let (mut inverted, mut hiz) = (0, 0);
+        let (mut inverted, mut hiz, mut periph) = (0, 0, 0);
         for &(reg, pi, bit) in &self.pps_out {
             if pi != i { continue; }
             let code = self.mem[reg] & self.implemented[reg];
@@ -1508,12 +1518,15 @@ impl Pic16 {
                 .or_else(|| self.clb_pin_level(code))
                 .or_else(|| self.uart_pins.iter().enumerate().find(|(_, p)| p.1 != 0 && p.1 == code)
                     .and_then(|(k, _)| self.uarts[k].tx_level(&self.mem, t).map(|_| true)));
-            if let Some(level) = level { high = high & !(1 << bit) | u8::from(level) << bit; }
+            if let Some(level) = level {
+                high = high & !(1 << bit) | u8::from(level) << bit;
+                periph |= 1 << bit;
+            }
         }
         let od = p.odcon.map_or(0, |a| self.mem[a]);
         let output = (!tris | uart.iter().copied().fold(0, |a, b| a | b)) & !hiz & self.implemented[p.tris] & self.implemented[p.port];
         PinState {
-            output, high, od, uart, inverted,
+            output, high, od, uart, inverted, periph,
             // WPU is disabled for an output, including an open-drain output released high.
             weak: p.wpu.map_or(0, |a| self.mem[a]) & !output | self.pullup.get(i).copied().unwrap_or(0),
             analog: p.ansel.map_or(0, |a| self.mem[a]) & !m,
@@ -1521,13 +1534,18 @@ impl Pic16 {
     }
 
     fn resolve_pins(&self, i: usize, t: u64, s: PinState, source_at: u64) -> u8 {
+        self.physical(i, t, s, source_at) & !s.analog
+    }
+
+    /// The levels on the pins themselves, whatever ANSELx says about the input buffers.
+    fn physical(&self, i: usize, t: u64, s: PinState, source_at: u64) -> u8 {
         let p = &self.ports[i];
         let driven = self.drive.mask(i, t);
         let ext = self.drive.level(i, t);
         let m = self.mclr_pin.filter(|&(k, _)| k == i && self.cfg.get("MCLRE") == Some(1)).map_or(0, |(_, m)| m);
         let input = ext | s.weak & !driven | m;
         let (output, high) = self.electrical_output(s, source_at);
-        (high & output | input & !output) & !s.analog
+        (high & output | input & !output)
             & !self.forced.get(i).copied().unwrap_or(0) & self.implemented[p.port]
     }
 
@@ -1558,6 +1576,19 @@ impl Pic16 {
         let at = self.cycles + 1;
         for i in 0..self.ports.len() {
             let s = self.pin_state(i, self.cycles);
+            let last = self.pin_history[i].back().map(|e| e.1);
+            if last == Some(s) && self.pin_history[i].len() <= 2 {
+                continue; // most looks: nothing has changed and nothing is old enough to drop
+            }
+            if let Some(old) = last.filter(|&old| old != s && (old.periph | s.periph) != 0) {
+                // A pin a peripheral drives, or has just been given or taken away: the change is the peripheral's. Both looks
+                // take the serial line as `log_tx_edges` left it; its next edge is logged there.
+                let mask = old.periph & old.output | s.periph & s.output;
+                let line = self.cycles.saturating_sub(1);
+                let was = self.physical(i, self.cycles, old, line);
+                let is = self.physical(i, self.cycles, s, line);
+                self.log_pins(i, self.cycles, (was ^ is) & mask, is);
+            }
             let h = &mut self.pin_history[i];
             if h.back().is_none_or(|e| e.1 != s) {
                 if h.back().is_some_and(|e| e.0 == at) { h.pop_back(); }
@@ -1567,6 +1598,37 @@ impl Pic16 {
             // state as well as changes of the current and following clocks for two-cycle instructions.
             // Interrupt-on-change looks only at the end of the instruction, which Doze can make long.
             while h.len() > 2 && h[1].0 < self.cycles.saturating_sub(4).min(self.ioc_at) { h.pop_front(); }
+        }
+    }
+
+    fn log_pins(&mut self, i: usize, at: u64, changed: u8, level: u8) {
+        for bit in (0..8u8).filter(|b| changed >> b & 1 != 0) {
+            self.pin_log.push((4 * at, self.ports[i].letter, bit, level >> bit & 1 != 0));
+        }
+    }
+
+    /// Logs the edges of the EUSART transmitters on their pins up to the cycle before this one: a character written in this
+    /// cycle starts in it, after the look that belongs to it.
+    fn log_tx_edges(&mut self) {
+        let (from, to) = (self.tx_edges, self.cycles.saturating_sub(1));
+        if to <= from {
+            return;
+        }
+        self.tx_edges = to;
+        for k in 0..self.uarts.len().min(2) {
+            if self.uarts[k].tx_quiet(from) {
+                continue;
+            }
+            let times: Vec<u64> = self.uarts[k].tx_times(from, to).collect();
+            for t in times {
+                if self.uarts[k].tx_signal(t) == self.uarts[k].tx_signal(t - 1) {
+                    continue;
+                }
+                for i in 0..self.ports.len() {
+                    let s = self.pin_state(i, t);
+                    self.log_pins(i, t, s.uart[k] & s.output, self.physical(i, t, s, t));
+                }
+            }
         }
     }
 
@@ -1970,6 +2032,7 @@ impl Pic16 {
     }
 
     fn sync_models(&mut self) {
+        self.log_tx_edges();
         self.publish_pins();
         self.sync_uarts();
         self.sync_captures(); // before the timers move on: a capture reads the count at its edge
@@ -2769,6 +2832,23 @@ impl Pic16 {
         self.mssps.iter().any(|q| q.num == num)
     }
 
+    /// Set the byte-level client that answers the SPI host of MSSP `num` (1-based). False when the part has no such MSSP.
+    pub fn spi_client(&mut self, num: u8, c: crate::periph::SpiClient) -> bool {
+        self.due = 0;
+        let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) else { return false };
+        s.spi = c;
+        s.byte_client = true;
+        true
+    }
+
+    /// Add an I2C client to the bus of MSSP `num` (1-based). False when the part has no such MSSP.
+    pub fn i2c_client(&mut self, num: u8, c: crate::periph::I2cClient) -> bool {
+        self.due = 0;
+        let Some(s) = self.mssps.iter_mut().find(|s| s.num == num) else { return false };
+        s.i2c.push(c);
+        true
+    }
+
     /// Set the external host that drives the I2C client mode of MSSP `num` (1-based). False when the part has no such MSSP.
     /// Byte level only: the PIC16 pin model does not put the MSSP waveforms on the pins.
     pub fn i2c_host(&mut self, num: u8, h: crate::periph::I2cHost) -> bool {
@@ -3492,6 +3572,12 @@ impl Pic16 {
     /// PC is cleared and the stack is empty. Peripherals do not exist yet.
     fn do_reset(&mut self, kind: Reset) {
         self.catch_up();
+        // the pins peripherals drive, which the Reset takes from them, and their levels
+        self.log_tx_edges();
+        let line = self.cycles.saturating_sub(1);
+        let driven: Vec<(u8, u8)> = (0..self.pin_history.len())
+            .map(|i| self.pin_history[i].back().map_or((0, 0), |&(_, s)| (s.periph & s.output, self.physical(i, self.cycles, s, line))))
+            .collect();
         self.due = 0;
         self.entry_sp = [None; 17];
         self.entry_irq = [false; 17];
@@ -3585,6 +3671,10 @@ impl Pic16 {
         }
         self.uart_scan = self.cycles;
         self.pin_history = (0..self.ports.len()).map(|i| VecDeque::from([(self.cycles, self.pin_state(i, self.cycles))])).collect();
+        for (i, (mask, was)) in driven.into_iter().enumerate() {
+            let is = self.physical(i, self.cycles, self.pin_history[i][0].1, line);
+            self.log_pins(i, self.cycles, (was ^ is) & mask, is);
+        }
         self.pps_seq = 0;
         self.ioc_at = self.cycles; // the pins are not watched during a Reset
         self.pc = self.reset_vector;
@@ -3955,7 +4045,7 @@ impl Pic16 {
     fn check_skip(&self) {
         let mut c = self.clone();
         c.catch_up();
-        let before = (c.mem.clone(), c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
+        let before = (c.mem.clone(), c.irq_new, c.tx.total(), (c.spi_log.total(), c.pin_log.total()), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
         c.sync_timers();
         c.wdt_tick();
         for a in 0..c.mem.len() {
@@ -3963,7 +4053,7 @@ impl Pic16 {
                 panic!("lazy sync: skipping at cycle {} (due {}) missed a change of {} ({a:#06X}): {:#04X} -> {:#04X}", self.cycles, self.due, c.names[a].as_deref().unwrap_or("?"), before.0[a], c.mem[a]);
             }
         }
-        let after = (c.irq_new, c.tx.total(), c.spi_log.total(), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
+        let after = (c.irq_new, c.tx.total(), (c.spi_log.total(), c.pin_log.total()), c.i2c_log.total(), c.ccps.iter().map(|x| x.out).collect::<Vec<_>>(), c.clcs.iter().map(|x| (x.on, x.q, x.clk, x.out)).collect::<Vec<_>>());
         assert!((before.1, before.2, before.3, before.4, before.5, before.6) == after && c.reset_req == self.reset_req, "lazy sync: skipping at cycle {} (due {}) missed a flag, a serial byte, a CCP output, a CLC or a reset", self.cycles, self.due);
     }
 
