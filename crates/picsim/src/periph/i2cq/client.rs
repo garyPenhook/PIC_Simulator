@@ -53,6 +53,8 @@ enum Next {
     Data,
     Address,
     Low(u8),
+    /// An address the module does not hear: it is not on its pins. [A201]
+    Unheard,
 }
 
 /// How a byte the host wrote concerns the module.
@@ -91,6 +93,8 @@ pub(super) struct Client {
     /// SCL is held: the falling edge it is held from and when the next phase would have come.
     held: Option<(u64, u64)>,
     armed: bool,
+    /// Between a Start that the module heard and the Stop.
+    pub on_bus: bool,
     hold: u8,
     pub sma: bool,
     pub r: bool,
@@ -208,7 +212,8 @@ impl I2cQ {
                 let Some(op) = self.cl.host.as_mut().and_then(|h| h.ops.pop_front()) else { return };
                 match op {
                     HostOp::Start => {
-                        self.pirv |= SCIF;
+                        self.check = true;
+                        self.pirv |= if self.lines.joined { SCIF } else { 0 };
                         self.condition(t, I2cEv::Start, log);
                     }
                     HostOp::Restart => self.cl.after(t, half, Ph::Restart),
@@ -222,16 +227,19 @@ impl I2cQ {
                 }
             }
             Ph::Restart => {
-                self.pirv |= RSCIF;
+                self.pirv |= if self.lines.joined { RSCIF } else { 0 };
                 self.condition(t, I2cEv::Restart, log);
             }
             Ph::Stop => {
-                self.pirv |= PCIF;
+                self.pirv |= if self.lines.joined { PCIF } else { 0 };
                 self.cl.sma = false;
                 self.cl.taking = false;
                 self.cl.next = Next::Data;
                 self.cl.prior = 0;
-                self.bfre_at = Some(t + 8 * self.pre(m));
+                if std::mem::take(&mut self.cl.on_bus) || self.lines.joined {
+                    self.free_from = Some(t);
+                    self.free = false;
+                }
                 log.push((self.num, t, I2cEv::Stop));
                 self.cl.after(t, half, Ph::Op);
             }
@@ -239,7 +247,7 @@ impl I2cQ {
                 let ours = match self.cl.next {
                     Next::Data => self.cl.taking && !self.cl.r,
                     Next::Low(_) => m.mem[self.con2] & 0x10 != 0, // ABD = 1: the high byte is still in RXB
-                    Next::Address => false,
+                    Next::Address | Next::Unheard => false,
                 };
                 if ours && self.rxbf && stretch {
                     self.cl.hold |= HOLD_RX;
@@ -326,8 +334,11 @@ impl I2cQ {
     fn condition(&mut self, t: u64, e: I2cEv, log: &mut Log<(u8, u64, I2cEv)>) {
         self.cl.sma = false;
         self.cl.taking = false;
-        self.cl.next = Next::Address;
-        self.bfre_at = None;
+        self.cl.next = if self.lines.joined { Next::Address } else { Next::Unheard };
+        if self.lines.joined {
+            self.cl.on_bus = true;
+            self.free_from = None;
+        }
         log.push((self.num, t, e));
         self.cl.after(t, self.cl.half(), Ph::Op);
     }
@@ -401,6 +412,7 @@ impl I2cQ {
                 self.count(first, b);
                 Kind::Data { first: first && self.acnt }
             }
+            Next::Unheard => Kind::Foreign { addr: true },
             Next::Address if ten => {
                 let hits = if mode == 2 { u8::from((b ^ reg(1)) & 0xFE == 0) | u8::from((b ^ reg(3)) & 0xFE == 0) << 1 } else { u8::from((b ^ reg(1)) & reg(3) & 0xFE == 0) };
                 let hits = if read { hits & self.cl.prior } else { hits };

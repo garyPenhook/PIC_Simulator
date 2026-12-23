@@ -68,11 +68,24 @@ fn flag(m: &Machine, name: &str) -> bool {
     panic!("no {name}")
 }
 
+/// SCL and SDA on RC0 and RC1 (DS40002214G 21.4, 36.3.2).
+fn route(m: &mut Machine) {
+    for (n, v) in [("I2C1SCLPPS", 0x10), ("I2C1SDAPPS", 0x11), ("ANSELC", 0xFC), ("ODCONC", 3), ("RC0PPS", 0x21), ("RC1PPS", 0x22), ("TRISC", 0xFC)] {
+        w(m, n, v);
+    }
+}
+
 /// Client on address 50h (A0h / A1h), the enable's false Start and Stop flags cleared.
 fn client(mode: u8, ops: &str) -> Machine {
+    client_and(mode, ops, "")
+}
+
+/// The same with `more` stimulus.
+fn client_and(mode: u8, ops: &str, more: &str) -> Machine {
     let dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/18F06Q41.toml")).unwrap();
     let mut m = Machine::new(dev).unwrap();
-    m.load_stimulus(&format!("[[i2c_host]]\nat = {AT}\nperiod = 40\nops = [{ops}]\n")).unwrap();
+    m.load_stimulus(&format!("[[i2c_host]]\nat = {AT}\nperiod = 40\nops = [{ops}]\n{more}")).unwrap();
+    route(&mut m);
     w(&mut m, "I2C1ADR0", 0xA0);
     w(&mut m, "I2C1CON0", 0x80 | mode);
     to(&mut m, 20);
@@ -515,6 +528,7 @@ fn notes_name_what_is_missing() {
         let dev = Device::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/18F06Q41.toml")).unwrap();
         let mut m = Machine::new(dev).unwrap();
         m.load_stimulus(stim).unwrap();
+        route(&mut m);
         w(&mut m, "I2C1CON0", 0x80 | mode);
         to(&mut m, 50);
         m.cpu.notes.iter().chain(m.cpu.p.notes.iter()).filter(|n| n.contains("I2C1")).cloned().collect::<Vec<_>>().join("\n")
@@ -544,4 +558,59 @@ fn a_new_script_replaces_the_old_one_at_the_next_enable() {
         to(&mut m, at + 3000);
         assert_eq!(log(&m)[seen..], [Start, Addr(0xA0, true), Stop], "at {at}");
     }
+}
+
+#[test]
+fn a_client_that_is_not_on_its_pins_hears_nothing() {
+    for (reg, v, why) in [("RC0PPS", 0, "RC0PPS is 0x00"), ("ANSELC", 0xFE, "SDA on RC1 is analog (ANSELC)")] {
+        let mut m = client(0, r#""S", "w 0xA0", "w 0x12", "Sr", "w 0xA0", "P""#);
+        w(&mut m, reg, v);
+        until(&mut m, "Stop", |m| log(m).last() == Some(&Stop));
+        assert_eq!(log(&m), [Start, Addr(0xA0, false), Write(0x12, false), Restart, Addr(0xA0, false), Stop], "{reg}");
+        assert_eq!((rd(&mut m, "I2C1PIR"), rd(&mut m, "I2C1STAT0") & SMA), (0, 0), "{reg}");
+        assert!(m.cpu.notes.iter().chain(&m.cpu.p.notes).any(|n| n.contains(why)), "{reg}: {:?}", m.cpu.notes);
+    }
+}
+
+#[test]
+fn bfre_of_a_client_follows_its_pins() {
+    const BFRE: u8 = 0x80;
+    let ops = r#""S", "w 0xA0", "P""#;
+    let mut m = client(0, ops);
+    to(&mut m, AT - 5);
+    assert_eq!(rd(&mut m, "I2C1STAT0") & BFRE, BFRE, "both lines high");
+    w(&mut m, "ANSELC", 0xFF);
+    m.cpu.step();
+    m.cpu.step();
+    assert_eq!(rd(&mut m, "I2C1STAT0") & BFRE, 0, "analog pins read 0");
+    // not on the bus: a transfer there does not show
+    let mut m = client(0, ops);
+    w(&mut m, "RC0PPS", 0);
+    w(&mut m, "TRISC", 0xFD); // or the latch would hold SCL low
+    until(&mut m, "Start", |m| log(m).last() == Some(&Start));
+    m.cpu.step();
+    assert_eq!(rd(&mut m, "I2C1STAT0") & BFRE, BFRE);
+}
+
+#[test]
+fn a_line_held_low_is_told_to_a_client_as_it_is() {
+    let mut m = client_and(0, r#""S", "w 0xA0", "P""#, "[[pin]]\nport = \"C\"\nbit = 1\nlevel = 0\n");
+    until(&mut m, "Stop", |m| log(m).last() == Some(&Stop));
+    assert_eq!(log(&m), [Start, Addr(0xA0, true), Stop]);
+    let n = m.cpu.notes.iter().chain(&m.cpu.p.notes).cloned().collect::<Vec<_>>().join("; ");
+    assert!(n.contains("SDA (RC1) is held low: the script goes on, a real host could not start") && !n.contains("waits"), "{n}");
+}
+
+/// Each condition is heard when the pins are set up at that moment. [A201]
+#[test]
+fn a_client_that_comes_to_its_pins_late_sees_the_stop() {
+    let mut m = client(0, r#""S", "w 0xA0", "P""#);
+    w(&mut m, "RC0PPS", 0);
+    w(&mut m, "TRISC", 0xFD);
+    until(&mut m, "address", |m| log(m).len() == 2);
+    w(&mut m, "RC0PPS", 0x21);
+    until(&mut m, "Stop", |m| pir(m, PCIF));
+    assert_eq!((log(&m), rd(&mut m, "I2C1PIR")), (vec![Start, Addr(0xA0, false), Stop], PCIF));
+    assert_eq!(rd(&mut m, "I2C1STAT0") & 0x80, 0, "BFRE: the bus free time begins with the Stop");
+    until(&mut m, "BFRE", |m| rd(m, "I2C1STAT0") & 0x80 != 0);
 }

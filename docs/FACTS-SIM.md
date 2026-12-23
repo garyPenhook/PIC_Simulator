@@ -527,8 +527,8 @@ NACKed and a read from nobody gives FFh.
 * `[A56]` host receive: RXB/RXBF/count at the 8th edge, MDR stall at the 7th edge of the next byte while RXBF = 1; the 9th clock sends ACKDT
   (count != 0) or ACKCNT (count 0); a NACK before the count ends is a Stop; the host's own NACK sets NACKIF.
 * `[A57]` P = 1 while MMA = 1 stops within one SCL period and clears MDR.
-* `[A58]` EN = 0 resets the state machine (count kept); on EN = 1 SCIF and PCIF are set 3 cycles later (errata); BFRE = 8 prescaled clocks after
-  the enable or a Stop.
+* `[A58]` EN = 0 resets the state machine (count kept); on EN = 1 SCIF and PCIF are set 3 cycles later (errata); BFRE = 8, 16, 32 or 64
+  prescaled clocks (BFRET, 36.5.3 p.673) after the enable or a Stop.
 * `[A59]` TXB written with TXBE = 0 sets TXWE and NACKIF and is dropped; RXB read with RXBF = 0 sets RXRE and NACKIF and returns the old byte.
 * `[A60]` TXB written with EN = 0 or in a mode that is not modelled only fills TXB. The host with 10-bit addressing, the multi-host modes, bus time-out, collisions and
   clock stretching by a client are not modelled. The R bit does not follow an address the host mode sends (36.5.4 note 1).
@@ -537,13 +537,37 @@ NACKed and a read from nobody gives FFh.
   address comes from TXB, whose write sets S, and software writes to S are ignored. S reads 1 until the condition is out.
   ACNT = 1 (36.3.12.1 p.617): the first byte after the address, sent or received, goes to I2CxCNTL too; a count of 0 at the 9th edge of the address sets
   CNTIF without ending the transfer, and the first byte received is answered with ACKDT.
-  * `[A198]` S = 1 while a Stop goes out is kept, and the Start follows after BFRE (the text has S wait for BFRE); with ABD = 1 a byte written to TXB meanwhile stays
-    there and starts nothing (36.5.1 p.669 has the write set S only with MMA = 0 or at a pause, and it may be data that comes late after a NACK). S = 1 at any other
+  * `[A198]` S = 1 while a Stop goes out is kept, and the Start follows after BFRE (the text has S wait for BFRE); with ABD = 1 a byte written to TXB meanwhile
+    starts the next transfer or is lost, by the clock of `[A199]`. S = 1 at any other
     time while the host runs, but for the pause for a Restart, does nothing and is not kept; a Start that S asked for is not taken back by S = 0 or CLRBF; a byte that was not sent (address refused, count 0) stays in TXB; the byte ACNT loads leaves I2CxCNTH alone and is not counted, as for
     the client (`[A191]`). With ACNT = 1 and neither a count nor a byte in TXB at the 9th edge of the address nothing holds SCL (MDR needs a count), so the
     transfer ends.
   * Notes: S written with ABD = 1 or in the middle of a transfer; TXB written during a Stop with ABD = 1; TXB written with ABD = 0 while idle and no S within 100 SCL periods; the end of an ACNT transfer for want of a byte; I2CxBTOC selecting a clock.
-    Checked with an XC8 program (write, Restart and read, counted block) against a memory client; not compared with MDB or silicon.
+    Checked with an XC8 program (write, Restart and read, counted block) against a memory client; not compared with MDB, and with silicon only for `[A199]`.
+  * `[A199]` the pause for a Restart. **Measured on a PIC18F16Q41** (Curiosity Nano, 64 and 16 MHz, SCL 100 kHz, ABD = 1, MCP9808, 2026-12-23); 36.5.1 p.669 has RSEN looked at
+    only at the 9th falling edge. RSEN = 0 at the pause ends the transfer with a Stop, with I2CxCNT = 0 and = 2 alike: MDR falls, then MMA, then PCIF is set, and later BFRE. An
+    address written before the next edge of the I2C clock (BAUD + 1 clocks of FOSC/4, here 2 us) still gets its Restart. Of 16 transfers in different phases the Stop came in 4 with
+    0.56 us between the two writes, 6 with 0.81, 8 with 1.06, 10 with 1.31, 12 with 1.56, 14 with 1.81 and in all from 2.06 us on; never both. With the address first and RSEN = 0
+    0 to 140 us after it the Restart came in all of 512 transfers. The Restart sets RSCIF and not PCIF. With RSEN = 0 by then MMA reads 0 from RSCIF until S is cleared, with
+    RSEN = 1 it stays 1. D follows the bytes the host sends and receives (36.5.4 p.674), at the 8th falling edge.
+    An address that comes after the Stop began: in its first 2 clocks (4 us) it is kept and the Start follows when the bus is free; from there until MMA falls, 3.5 clocks into the
+    Stop, it stays in TXB and nothing starts, not even later; after that it starts the next transfer as on an idle bus. 80 gaps from 0.7 to 81 us, 16 transfers each: the
+    simulator has the same number of Restarts, new Starts and lost addresses for every one of them; the new Start comes up to 2.4 us later on the part.
+    That MMA reads 1 until the Start when the address was kept fits three diagnostic builds of 2026-12-15 (PCIF interrupt with MMA = 1, BFRE = 0, count 2), which cannot be built
+    again with the same timing. Assumed: the clock runs on from the 9th edge, S = 1 (ABD = 0) at the pause counts like the address, and every Stop has these times, also one after a
+    NACK, after the last byte or by P. A program that clears RSEN at the pause, or writes TXB during a Stop, gets a note.
+    Drivers, 100 reads of the MCP9808 each, board / simulator: interrupts with the address first 100 / 100 good; interrupts with RSEN first fail in both with the same registers in the
+    Stop interrupt (PIR 05, STAT0 88, STAT1 00, CON0 84, count 2); a polling driver with RSEN first 2 / 0 good in one build. In another build of it the address follows after 3 us, in
+    the first 2 clocks of the Stop: it reads the sensor in both, by a Stop and a new Start.
+  * `[A200]` pins (21.4 p.324, Table 21-1 note 1 p.323, 36.3.2 p.605, 36.5.4 p.674): SCL and SDA each need one pin that I2CxSCLPPS / I2CxSDAPPS and RxyPPS (0x21, 0x22) both select; else no
+    client hears the host and its address gets a NACK. BFRE needs both lines high: an analog pin (reads 0) or a line held low, by a `[[pin]]` or by LATx on a pin without the
+    module, keeps the Start waiting, and it goes out the bus free time after both are high; a host whose bus stays low for 100 SCL periods gets a note. BFRET and BAUD count as they are when the time ends. The bus has pull-ups for the module, not for PORTx. Levels are not looked at during a transfer. ODCONx = 0 and
+    TRISx = 1 only give a note: 36.3.2 asks for open-drain outputs with TRISx clear, 21.3 p.323 has the I2C module override TRISx.
+  * `[A201]` the client modes hear a Start, Restart or Stop, and set its flag, when the pins are set up so at that moment; they take part in a transfer when they heard its Start or Restart.
+  * `[A202]` RxyI2C (19.14.9 p.313): PU other than 00 pulls the pin up, whatever WPUxy is, also on an open-drain output. SLEW and TH are electrical and do nothing here; SLEW = 10 and PU = 11 with
+    FME = 0 are reserved and give a note (the table has a two-bit FME, I2CxCON2 of this part one bit).
+  * D-SIM-22: after a Reset DS40002214G (Table 3-1 p.13, Table 21-1 p.322) has SCL1 on RC0 and SDA1 on RC1 of the 14-pin parts; Microchip's device file (PIC18F-Q_DFP 1.31.492,
+    PIC18F06Q41.PIC) resets I2C1SCLPPS to 0x11 (RC1) and I2C1SDAPPS to 0x10 (RC0). The simulator has the values of the device file; a program should write both registers. Not measured.
 * Q41 I2C client modes (`periph/i2cq/client.rs`; DS40002214G 36.4.1 p.622-642, Figures 36-9, 36-10, 36-13 to 36-22, registers 36.5; `tests/i2cq_client.rs`): MODE 000 (four 7-bit
   addresses), 001 (two, masked), 010 (two 10-bit addresses) and 011 (one, masked), against the byte-level `[[i2c_host]]` script (`port` = I2C module). The edges have their times, but
   nothing is put on the pins.

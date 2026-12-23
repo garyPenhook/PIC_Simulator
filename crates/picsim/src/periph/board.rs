@@ -839,11 +839,20 @@ impl Periph {
         PeriphPins { p: self, m, now }
     }
 
-    /// The register values `hw_wiring` reads for the OLED `o` on host `num` (0 where it reads none).
+    /// The register values `hw_wiring` reads for the OLED `o` on host `num` (0 where it reads none). An analog pin of a Q41 module has bit 7 set
+    /// in the value of its RxyPPS, which has no such bit.
     fn hw_key(&self, m: &DataMem, o: &Oled, num: u8) -> [u8; 4] {
         let Some(pp) = self.i2c_pps.iter().find(|p| p.num == num) else { return [0; 4] };
-        let out = |pin: Pin| self.ppsout.iter().find(|&&(_, pi, bit)| self.ports[pi].letter == pin.0 && bit == pin.1).map_or(0, |&(reg, ..)| m.mem[reg]);
+        let out = |pin: Pin| {
+            let sel = self.ppsout.iter().find(|&&(_, pi, bit)| self.ports[pi].letter == pin.0 && bit == pin.1).map_or(0, |&(reg, ..)| m.mem[reg]);
+            sel & 0x7F | u8::from(self.hw_analog(m, num, pin)) << 7
+        };
         [m.mem[pp.scl_in], m.mem[pp.sda_in], out(o.scl), out(o.sda)]
+    }
+
+    /// The I2C module of a Q41 hears nothing on an analog pin (`[A200]` of `i2cq.rs`).
+    fn hw_analog(&self, m: &DataMem, num: u8, pin: Pin) -> bool {
+        self.i2cqs.iter().any(|q| q.num == num) && self.ports.iter().position(|p| p.letter == pin.0).is_some_and(|i| self.analog(m, i, 1 << pin.1))
     }
 
     fn hw_wiring(&self, m: &DataMem, o: &Oled, num: u8) -> Result<(), String> {
@@ -862,6 +871,9 @@ impl Periph {
             let sel: Pin = (b'A' + (v >> 3 & 7), v & 7);
             if sel != pin {
                 return Err(format!("{inname} selects {} but the OLED {name} is on {}", pin_name(sel), pin_name(pin)));
+            }
+            if self.hw_analog(m, num, pin) {
+                return Err(format!("{name} on {} is analog (ANSEL{}) and reads 0", pin_name(pin), pin.0 as char));
             }
             let out = self.ppsout.iter().find(|&&(_, pi, bit)| self.ports[pi].letter == pin.0 && bit == pin.1);
             match out {

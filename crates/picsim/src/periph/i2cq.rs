@@ -1,8 +1,8 @@
 //! I2C module of the PIC18-Q41 (DS40002214G ch.36 p.603-660). This file has the host mode with 7-bit addressing (I2CxCON0 MODE = 100);
 //! the client modes are in `i2cq/client.rs`. The host with 10-bit addressing, the multi-host modes, bus time-out, bus collisions and clock
 //! stretching by a client are not modelled (a note is logged for the modes). The outside world of the host is the `[[i2c]]` clients of the stimulus file (as for the Q10 MSSP); the bytes and
-//! conditions the host puts on the bus go to the same log. The bus has pull-ups and no other host. PPS, TRIS and the pins
-//! are not modelled. I2CxCLK other than FOSC/4 logs a note and runs as FOSC/4.
+//! conditions the host puts on the bus go to the same log. The bus has pull-ups and no other host. Of the pins the model has which ones
+//! the module is on and whether they read high (`Lines`, from `Periph::i2cq_lines`), but no waveform. I2CxCLK other than FOSC/4 logs a note and runs as FOSC/4.
 //!
 //! Sourced rules (register bits checked against the register summary p.695):
 //! * One SCL period is (BAUD + 1) prescaled clocks times 5, or times 4 with FME = 1 (36.4.2.2); I2CxCLK = FOSC/4 is one
@@ -39,17 +39,34 @@
 //!   A NACK before the count ends is a Stop. The host's own NACK sets NACKIF (worst case for a driver).
 //! * `[A57]` P = 1 while MMA = 1 ends the transfer with a Stop within one SCL period and clears MDR.
 //! * `[A58]` EN = 0 resets the state machine (MMA = 0, MDR = 0, TXBE = 1, RXBF = 0, count kept). On EN = 1 SCIF and PCIF may
-//!   be set (errata), modelled as set 3 cycles after the enable. BFRE becomes 1 eight prescaled clocks after the enable
-//!   or a Stop.
+//!   be set (errata), modelled as set 3 cycles after the enable. BFRE becomes 1 after the
+//!   enable or a Stop when 8, 16, 32 or 64 (BFRET, 36.5.3) prescaled clocks have passed.
 //! * `[A59]` A TXB write while TXBE = 0 sets TXWE and NACKIF and is dropped; a read of RXB with RXBF = 0 sets RXRE and
 //!   NACKIF and gives the old byte.
 //! * `[A60]` A TXB write with EN = 0 or in a mode that is not modelled only fills TXB.
 //! * `[A198]` S = 1 while a Stop goes out is kept: the Start follows after the bus free time (a P written then does not drop it). With
-//!   ABD = 1 a byte written to TXB meanwhile stays there and starts nothing (36.5.1 has the write set S only with MMA = 0 or at a pause;
-//!   it may be data that comes late after a NACK); a note is logged. S = 1 at any other time while the host runs, but for the pause
+//!   ABD = 1 a byte written to TXB meanwhile starts the next transfer or is lost, by the clock of `[A199]`; a note is logged. S = 1 at any other time while the host runs, but for the pause
 //!   for a Restart, does nothing and is not kept (a note is logged). A Start that S asked for is not taken back by S = 0 or CLRBF. A byte that was not sent (address refused, count 0) stays in TXB. The first byte loaded into
 //!   I2CxCNTL (ACNT) leaves I2CxCNTH alone and is not counted, as for the client (`[A191]`). With ACNT = 1 and neither a count nor a
 //!   byte in TXB at the 9th edge of the address nothing holds SCL (MDR needs a count), so the transfer ends (a note is logged).
+
+//! * `[A199]` The pause for a Restart, measured on a PIC18F16Q41 (Curiosity Nano, 100 kHz, ABD = 1, MCP9808); 36.5.1 p.669 speaks of RSEN only at
+//!   the 9th falling edge. RSEN = 0 at the pause ends the transfer with a Stop, whatever I2CxCNT is, at the next edge of the I2C clock (BAUD + 1
+//!   clocks, a fifth of an SCL period with FME = 0). An address written before that edge gets its Restart: with 0.5 us between the two writes 12 of
+//!   16 transfers did, with 2 us none. The Restart sets RSCIF and not PCIF; with RSEN = 0 by then MMA reads 0 from RSCIF until S is cleared.
+//!   An address that comes later meets the Stop: in its first 2 clocks it is kept and the Start follows when the bus is free (MMA reads 1
+//!   until then); from there until MMA falls, 3.5 clocks into the Stop, it stays in TXB and starts nothing, not even later; after that it
+//!   starts the next transfer as on an idle bus. Assumed: that clock runs on from the 9th edge, S = 1 (ABD = 0) at the pause counts like the
+//!   address, and every Stop has these times.
+//! * `[A200]` Pins (21.4 p.324, Table 21-1 note 1, 36.3.2 p.605, 36.5.4): SCL and SDA each need one pin that the I2CxSCLPPS / I2CxSDAPPS input
+//!   and the RxyPPS output select. Otherwise no client hears the host: its address gets a NACK. BFRE needs both lines high, so an analog pin
+//!   (reads 0) or one held low keeps the Start waiting, and the bus free time after both are high it goes out. While a transfer runs the
+//!   levels are not looked at. ODCONx = 0 or TRISx = 1 on such a pin only give a note: 36.3.2 asks for open-drain outputs with TRISx
+//!   cleared, 21.3 has the module override TRISx.
+//! * `[A202]` The pad registers RxyI2C (19.14.9 p.313): PU other than 00 pulls the pin up, whatever WPUxy is, also on an open-drain output. SLEW
+//!   and TH are electrical and do nothing here.
+//! * `[A201]` The client modes hear a Start, Restart or Stop, and set its flag, when the pins are set up as in `[A200]` at that moment. They take
+//!   part in a transfer when they heard its Start or Restart.
 
 use crate::log::Log;
 use super::mssp::{I2cClient, I2cEv, I2cHost};
@@ -79,6 +96,10 @@ enum Ev {
     TryStart,
     LoadAddress,
     RestartFlag,
+    /// RSEN is 0 at the pause for a Restart. [A199]
+    PauseOver,
+    /// MMA falls during a Stop. [A199]
+    HostOff,
     Tx8,
     Tx9,
     Rx7,
@@ -104,9 +125,21 @@ enum St {
     Stopping,
 }
 
+/// What the pins do for the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lines {
+    /// SCL and SDA read high while nobody sends: the bus can be free.
+    pub high: bool,
+    /// Both have a digital pin that is input and output of the module.
+    pub joined: bool,
+}
+
 #[derive(Clone)]
 pub struct I2cQ {
     pub num: u8,
+    pub lines: Lines,
+    /// A transfer begins: say what is wrong with the pins (`Periph::i2cq_faults`).
+    pub check: bool,
     con0: usize,
     con1: usize,
     con2: usize,
@@ -151,7 +184,19 @@ pub struct I2cQ {
     /// The byte after the address is next: it loads the count with ACNT = 1.
     first: bool,
     rw: bool,
-    bfre_at: Option<u64>,
+    /// Since when both lines are high with no transfer, and whether the bus free time after it is past.
+    free_from: Option<u64>,
+    free: bool,
+    /// A line is low with the host idle: when to say so, and whether that is done.
+    low_due: Option<u64>,
+    low_told: bool,
+    /// The 9th edge that began the pause for a Restart.
+    paused_at: u64,
+    /// MMA reads 0 in a Restart with RSEN = 0. [A199]
+    dip: bool,
+    /// When the Stop that goes out began, and whether MMA reads 1 after it for the Start that was asked for before MMA fell. [A199]
+    stop_at: u64,
+    again: bool,
     /// TXB was written with ABD = 0 while the host was idle: when to say that no Start came of it.
     unstarted: Option<u64>,
     sel: Option<(usize, bool)>,
@@ -178,18 +223,20 @@ impl I2cQ {
 
     /// Something is under way that `sync` must follow cycle by cycle (`Periph::tick` does not skip a sync meanwhile).
     pub fn busy(&self) -> bool {
-        !self.q.is_empty() || self.bfre_at.is_some() || self.cl.busy()
+        !self.q.is_empty() || self.free_from.is_some() && !self.free && !self.mma || self.check || self.cl.busy()
     }
 
     /// The next thing `sync` has to do while the module is not `busy`.
     pub fn next_due(&self) -> Option<u64> {
-        self.unstarted
+        self.unstarted.into_iter().chain(self.low_due).min()
     }
 
     pub fn find(dev: &Device, n: u8) -> Option<(I2cQ, [usize; 10])> {
         let a = |s: &str| addr(dev, &format!("I2C{n}{s}"));
         let s = I2cQ {
             num: n,
+            lines: Lines { high: true, joined: true },
+            check: false,
             con0: a("CON0")?,
             con1: a("CON1")?,
             con2: a("CON2")?,
@@ -232,7 +279,14 @@ impl I2cQ {
             is_addr: false,
             first: false,
             rw: false,
-            bfre_at: None,
+            free_from: None,
+            free: false,
+            low_due: None,
+            low_told: false,
+            paused_at: 0,
+            dip: false,
+            stop_at: 0,
+            again: false,
             unstarted: None,
             sel: None,
             expect_addr: false,
@@ -251,10 +305,10 @@ impl I2cQ {
         [self.con2, self.pie, self.baud, self.clk].into_iter().chain(self.btoc).chain(self.adr).chain(self.adb)
     }
 
-    fn en(&self, m: &DataMem) -> bool {
+    pub fn en(&self, m: &DataMem) -> bool {
         m.mem[self.con0] & 0x80 != 0
     }
-    fn host(&self, m: &DataMem) -> bool {
+    pub fn host(&self, m: &DataMem) -> bool {
         self.en(m) && m.mem[self.con0] & 7 == 4
     }
     /// Address buffer disable: the address goes through TXB.
@@ -266,10 +320,21 @@ impl I2cQ {
     }
     /// One SCL period in instruction cycles.
     fn t(&self, m: &DataMem) -> u64 {
-        (if m.mem[self.con2] & 0x20 != 0 { 4 } else { 5 }) * (u64::from(m.mem[self.baud]) + 1)
+        (if self.fme(m) { 4 } else { 5 }) * (u64::from(m.mem[self.baud]) + 1)
+    }
+    pub fn fme(&self, m: &DataMem) -> bool {
+        m.mem[self.con2] & 0x20 != 0
     }
     fn pre(&self, m: &DataMem) -> u64 {
         u64::from(m.mem[self.baud]) + 1
+    }
+    /// The time both lines have to be high until the bus is free: BFRET (36.5.3).
+    fn free_time(&self, m: &DataMem) -> u64 {
+        (8 << (m.mem[self.con2] & 3)) * self.pre(m)
+    }
+    /// When the bus is free if the lines stay high, by BFRET and BAUD as they are now. Once it is free it stays so.
+    fn free_at(&self, m: &DataMem) -> Option<u64> {
+        self.free_from.map(|t| if self.free { t } else { t + self.free_time(m) })
     }
     fn sched(&mut self, at: u64, e: Ev) {
         self.seq += 1;
@@ -282,7 +347,8 @@ impl I2cQ {
 
     /// Hardware owned bits and derived flags into the registers.
     fn publish(&mut self, m: &mut DataMem, now: u64) {
-        let bfre = self.en(m) && !self.mma && self.bfre_at.is_some_and(|b| now >= b);
+        let bfre = self.en(m) && !self.mma && self.free_at(m).is_some_and(|b| now >= b);
+        self.free = bfre;
         let c0 = m.mem[self.con0] & 0xC7 | u8::from(self.s) << 5 | u8::from(self.mdr) << 3;
         let c = &self.cl;
         m.mem[self.con0] = c0 | u8::from(c.cstr()) << 4;
@@ -293,7 +359,7 @@ impl I2cQ {
             | u8::from(c.rxo) << 2
             | u8::from(c.txu) << 1;
         // R is the request of the last matching received address; what the host sends does not show in it (36.5.4 note 1)
-        m.mem[self.stat0] = u8::from(bfre) << 7 | u8::from(c.sma) << 6 | u8::from(self.mma) << 5 | u8::from(c.r) << 4 | u8::from(c.d) << 3;
+        m.mem[self.stat0] = u8::from(bfre) << 7 | u8::from(c.sma) << 6 | u8::from(self.mma && !self.dip || self.again) << 5 | u8::from(c.r) << 4 | u8::from(c.d) << 3;
         for (v, a) in self.adb_v.iter_mut().zip(self.adb) {
             if let Some(v) = v.take() {
                 m.mem[a] = v;
@@ -318,9 +384,11 @@ impl I2cQ {
         for e in &mut self.q {
             e.0 += d;
         }
-        for t in [&mut self.bfre_at, &mut self.unstarted].into_iter().flatten() {
+        for t in [&mut self.free_from, &mut self.unstarted, &mut self.low_due].into_iter().flatten() {
             *t += d;
         }
+        self.paused_at += d;
+        self.stop_at += d;
         self.cl.sleep(d);
     }
 
@@ -334,11 +402,43 @@ impl I2cQ {
         self.p = false;
         self.txbe = true;
         self.rxbf = false;
-        self.bfre_at = None;
+        self.free_from = None;
         self.unstarted = None;
+        self.low_due = None;
+        self.low_told = false;
+        self.dip = false;
+        self.again = false;
         self.sel = None;
         self.expect_addr = false;
         self.read_idx = None;
+        self.check = false;
+    }
+
+    /// BFRE follows the lines while no transfer runs; a Start that waits goes out once the bus is free. A host whose bus stays low for 100 SCL
+    /// periods is told, as the program may wait for BFRE before it asks for a Start. [A200]
+    fn follow_lines(&mut self, m: &DataMem, now: u64) {
+        if !self.en(m) || self.mma || self.st == St::Stopping || self.cl.on_bus {
+            return;
+        }
+        if self.lines.high {
+            self.low_due = None;
+            self.low_told = false;
+            if self.free_from.is_none() {
+                self.free_from = Some(now);
+                if self.st == St::StartPending {
+                    self.sched(now + self.free_time(m), Ev::TryStart);
+                }
+            }
+            return;
+        }
+        self.free_from = None;
+        if self.low_due.is_some_and(|t| t <= now) {
+            self.low_due = None;
+            self.low_told = true;
+            self.check = true;
+        } else if self.low_due.is_none() && !self.low_told && self.host(m) {
+            self.low_due = Some(now + 100 * self.t(m));
+        }
     }
 
     pub fn sync(&mut self, m: &mut DataMem, now: u64, ev: &mut Vec<u64>, i2c_log: &mut Log<(u8, u64, I2cEv)>, notes: &mut BTreeSet<String>) {
@@ -363,6 +463,7 @@ impl I2cQ {
             }
         }
         self.acnt = m.mem[self.con2] & 0x80 != 0;
+        self.follow_lines(m, now);
         let before = (self.pirv, self.errv, self.rxbf, self.txbe, self.mma, self.cnt_v, self.cl.sma);
         while let Some(&(t, _, e)) = self.q.first() {
             if t > now {
@@ -388,7 +489,13 @@ impl I2cQ {
                 if self.st != St::StartPending {
                     return;
                 }
+                match self.free_at(m) {
+                    Some(b) if b <= t => {}
+                    Some(b) => return self.sched(b, Ev::TryStart), // BFRET or BAUD was written meanwhile
+                    None => return,                               // `follow_lines` asks again when the lines are high
+                }
                 self.mma = true;
+                self.again = false;
                 self.pirv |= 1;
                 self.expect_addr = true;
                 self.sel = None;
@@ -399,6 +506,7 @@ impl I2cQ {
             }
             Ev::LoadAddress => {
                 self.s = false;
+                self.dip = false;
                 if self.abd(m) {
                     self.shift = self.txb;
                     self.txbe = true;
@@ -409,8 +517,26 @@ impl I2cQ {
                 self.st = St::Tx;
                 self.sched(t + 8 * tt, Ev::Tx8);
             }
-            Ev::RestartFlag => self.pirv |= 2,
+            Ev::RestartFlag => {
+                self.pirv |= 2;
+                self.dip = !self.rsen(m); // [A199]
+            }
+            Ev::PauseOver => {
+                if self.st == St::PauseRestart && !self.rsen(m) {
+                    self.mdr = false;
+                    self.begin_stop(m, t);
+                    let n = self.num;
+                    notes.insert(format!("I2C{n}: RSEN was cleared at the pause for a Restart, which ends the transfer with a Stop (measured on a PIC18F16Q41). For a Restart write the address (or S = 1) first and clear RSEN after it"));
+                }
+            }
+            Ev::HostOff => {
+                self.mma = false;
+                self.dip = false;
+                self.free_from = None;
+                self.again = self.s;
+            }
             Ev::Tx8 => {
+                self.cl.d = !self.is_addr;
                 if self.txbe && self.cnt_v != 0 && !(self.is_addr && self.rw) {
                     self.mdr = true;
                     self.st = St::StallTx;
@@ -424,7 +550,7 @@ impl I2cQ {
                 self.ackstat = !ack;
                 if !ack {
                     self.errv |= 0x10;
-                    self.end(m, t, tt);
+                    self.end(m, t);
                     return;
                 }
                 self.is_addr = false;
@@ -436,7 +562,7 @@ impl I2cQ {
                         notes.insert(format!("I2C{0}: ACNT = 1 with I2C{0}CNT = 0 and nothing in I2C{0}TXB at the end of the address: the transfer ends there", self.num));
                     }
                     if !first_counts || !self.rw && self.txbe {
-                        self.end(m, t, tt);
+                        self.end(m, t);
                         return;
                     }
                 }
@@ -464,6 +590,7 @@ impl I2cQ {
                     _ => 0xFF,
                 };
                 self.rxbf = true;
+                self.cl.d = true;
                 self.count(self.first, self.rxb);
                 self.read_idx = Some(log.total());
                 log.push((self.num, t, I2cEv::Read(self.rxb, true)));
@@ -484,10 +611,9 @@ impl I2cQ {
                 if self.cnt_v == 0 || nack {
                     self.pirv |= 0x80;
                     if self.rsen(m) && self.cnt_v == 0 {
-                        self.mdr = true;
-                        self.st = St::PauseRestart;
+                        self.pause(t);
                     } else {
-                        self.begin_stop(t, tt);
+                        self.begin_stop(m, t);
                     }
                     return;
                 }
@@ -503,23 +629,33 @@ impl I2cQ {
                 self.sel = None;
                 log.push((self.num, t, I2cEv::Stop));
                 self.st = St::Idle;
-                self.bfre_at = Some(t + 8 * self.pre(m));
+                self.free_from = Some(t);
+                self.free = false;
+                self.dip = false;
                 // S = 1 came during the Stop [A198]
-                if std::mem::take(&mut self.s) && self.host(m) {
-                    self.start(t);
+                let next = std::mem::take(&mut self.s) && self.host(m);
+                self.again &= next;
+                if next {
+                    self.start(m, t);
                 }
             }
         }
     }
 
     /// The 9th edge of the last byte: the Stop, or the pause for a Restart.
-    fn end(&mut self, m: &DataMem, t: u64, tt: u64) {
+    fn end(&mut self, m: &DataMem, t: u64) {
         if self.rsen(m) {
-            self.mdr = true;
-            self.st = St::PauseRestart;
+            self.pause(t);
         } else {
-            self.begin_stop(t, tt);
+            self.begin_stop(m, t);
         }
+    }
+
+    /// The pause for a Restart.
+    fn pause(&mut self, t: u64) {
+        self.mdr = true;
+        self.st = St::PauseRestart;
+        self.paused_at = t;
     }
 
     /// The next data byte into the shift register, or SCL held until there is one.
@@ -538,24 +674,28 @@ impl I2cQ {
     }
 
     /// The Start is asked for: it comes when the bus is free.
-    fn start(&mut self, now: u64) {
+    fn start(&mut self, m: &DataMem, now: u64) {
         self.s = true;
         self.unstarted = None;
         self.st = St::StartPending;
-        let at = self.bfre_at.map_or(now, |b| b.max(now)); // [A51]
-        self.sched(at, Ev::TryStart);
+        self.check = true;
+        if let Some(b) = self.free_at(m) {
+            self.sched(b.max(now), Ev::TryStart); // [A51]
+        }
     }
 
-    fn begin_stop(&mut self, t: u64, tt: u64) {
+    fn begin_stop(&mut self, m: &DataMem, t: u64) {
         self.st = St::Stopping;
-        self.sched(t + tt, Ev::StopDone);
+        self.stop_at = t;
+        self.sched(t + 7 * self.pre(m) / 2, Ev::HostOff);
+        self.sched(t + self.t(m), Ev::StopDone);
     }
 
     /// A byte the host writes: the address after a Start or Restart, otherwise data. Returns the client's acknowledge.
     fn client_write(&mut self, b: u8, t: u64, log: &mut Log<(u8, u64, I2cEv)>) -> bool {
         if self.expect_addr {
             self.expect_addr = false;
-            self.sel = self.i2c.iter().position(|c| c.address == b >> 1 && !c.absent).map(|i| (i, b & 1 != 0));
+            self.sel = self.i2c.iter().position(|c| c.address == b >> 1 && !c.absent && self.lines.joined).map(|i| (i, b & 1 != 0));
             if let Some((i, read)) = self.sel { self.i2c[i].addressed(read); }
             let ack = self.sel.is_some();
             log.push((self.num, t, I2cEv::Addr(b, ack)));
@@ -610,10 +750,15 @@ impl I2cQ {
                     self.cl.off();
                 }
                 if en && !was {
-                    self.bfre_at = Some(now + 8 * self.pre(m));
+                    self.free_from = Some(now);
+                    self.free = false;
                     self.sched(now + 3, Ev::Spurious); // [A58]
                 } else if was && !en {
                     self.reset();
+                }
+                if self.st == St::PauseRestart && old & !v & 0x40 != 0 {
+                    let clock = self.pre(m);
+                    self.sched(self.paused_at + ((now - self.paused_at) / clock + 1) * clock, Ev::PauseOver);
                 }
                 if self.client(m) {
                     self.cl.arm(now);
@@ -627,7 +772,7 @@ impl I2cQ {
                             let n = self.num;
                             notes.insert(format!("I2C{n}: a write of S = 1 is ignored in host mode while ABD = 1: the write of the address to I2C{n}TXB starts the transfer"));
                         }
-                        St::Idle if !self.mma => self.start(now),
+                        St::Idle if !self.mma => self.start(m, now),
                         St::PauseRestart => self.do_restart(m, now, log),
                         // [A198]
                         St::Stopping => self.s = true,
@@ -651,8 +796,7 @@ impl I2cQ {
                     // a Start or Restart that was going out is over; one asked for during a Stop still follows it
                     self.s &= self.st == St::Stopping;
                     self.mdr = false;
-                    self.st = St::Stopping;
-                    self.sched(now + tt, Ev::StopDone);
+                    self.begin_stop(m, now);
                 }
             }
             STAT0 => {}
@@ -671,7 +815,11 @@ impl I2cQ {
                     if self.st == St::StartPending && self.abd(m) {
                         self.abort();
                         self.s = false;
+                        self.again = false;
                         self.st = St::Idle;
+                    } else if self.st == St::Stopping && self.abd(m) {
+                        self.s = false; // the address it waited with is gone
+                        self.again = false;
                     }
                 }
             }
@@ -693,7 +841,7 @@ impl I2cQ {
                     if self.host(m) {
                         let abd = self.abd(m);
                         match self.st {
-                            St::Idle if !self.mma && abd => self.start(now),
+                            St::Idle if !self.mma && abd => self.start(m, now),
                             St::Idle if !self.mma => self.unstarted = Some(now + 100 * tt),
                             St::StallTx => {
                                 self.mdr = false;
@@ -706,8 +854,14 @@ impl I2cQ {
                             }
                             St::PauseRestart if abd => self.do_restart(m, now, log),
                             St::Stopping if abd => {
+                                // [A199]
+                                self.s |= !self.mma || now < self.stop_at + 2 * self.pre(m);
+                                if !self.mma {
+                                    return self.publish(m, now); // the program may write the next address now
+                                }
                                 let n = self.num;
-                                notes.insert(format!("I2C{n}: I2C{n}TXB was written while a Stop was going out (ABD = 1): the byte stays in I2C{n}TXB and starts no transfer; wait for PCIF, or for MMA = 0, before the next address"));
+                                let then = if self.s { "starts the next transfer; 2 clocks of the module into the Stop it would have been lost" } else { "stays there and starts no transfer; in the first 2 clocks of the Stop it would have" };
+                                notes.insert(format!("I2C{n}: I2C{n}TXB was written while a Stop was going out (ABD = 1): the byte {then} (measured on a PIC18F16Q41). Wait for PCIF, or for MMA = 0, before the next address"));
                             }
                             _ => {}
                         }

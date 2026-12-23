@@ -54,7 +54,7 @@ use crc::Crc;
 use wdt::Wdt;
 use cmp::Cmp;
 use cwg::Cwg;
-use i2cq::I2cQ;
+use i2cq::{I2cQ, Lines};
 pub(crate) use mssp::Mssp;
 use nvm::Nvm;
 use nvmq::NvmQ;
@@ -133,6 +133,10 @@ impl Flag {
 /// every data address: `pps_pin` decodes it, and it is never a register to hook or watch. Used for the fixed T1CKI (RC0) and
 /// T1G (RB5) of the PIC18(L)F2x/4xK22 (DS40001412H Tables 2 and 3 p.6-7).
 pub(crate) const FIXED_PIN: usize = 1 << 20;
+
+/// RxyPPS codes of the I2C1 module of the Q41 (DS40002214G Table 21-2 p.323).
+const I2C1_SCL: u8 = 0x21;
+const I2C1_SDA: u8 = 0x22;
 
 /// The output source code of an RxyPPS register, or of a fixed routing `FIXED_PIN + code`.
 fn out_code(m: &DataMem, reg: usize) -> u8 {
@@ -549,6 +553,8 @@ struct Port {
     wpu: Option<usize>,
     odcon: Option<usize>,
     wpu_disable: Option<(usize, u8)>,
+    /// The I2C pad registers (RxyI2C) of the Q41, with the pin's mask.
+    pads: Vec<(usize, u8)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -885,7 +891,8 @@ impl Periph {
                         .map(|f| (s.addr as usize, 1u8 << f.pos)))
                 } else { None };
                 p.ports.push(Port { letter, port, lat, tris, ansel: addr(dev, &format!("ANSEL{l}")),
-                    wpu: addr(dev, &format!("WPU{l}")), odcon: addr(dev, &format!("ODCON{l}")), wpu_disable });
+                    wpu: addr(dev, &format!("WPU{l}")), odcon: addr(dev, &format!("ODCON{l}")), wpu_disable,
+                    pads: (0..8).filter_map(|b| Some((addr(dev, &format!("R{l}{b}I2C"))?, 1 << b))).collect() });
             }
         }
         // The Q10's NVMCON registers, or the EECON1/EECON2 of the PIC18(L)F2x/4xK22 (`Nvm::find_k22`).
@@ -986,7 +993,7 @@ impl Periph {
             if let (Some(a), Some(b)) = (addr(dev, &sc), addr(dev, &sd))
                 && n == 1
             {
-                p.i2c_pps.push(I2cPps { num: n, scl_in: a, sda_in: b, scl_name: sc, sda_name: sd, scl_code: 0x21, sda_code: 0x22 });
+                p.i2c_pps.push(I2cPps { num: n, scl_in: a, sda_in: b, scl_name: sc, sda_name: sd, scl_code: I2C1_SCL, sda_code: I2C1_SDA });
             }
         }
         // PIC18(L)F2x/4xK22: SCL1 = RC3, SDA1 = RC4; SCL2/SDA2 = RB1/RB2 on the 28-pin parts, RD0/RD1 on the 40/44-pin parts
@@ -1113,6 +1120,7 @@ impl Periph {
             regs.extend(port.wpu);
             regs.extend(port.odcon);
             regs.extend(port.wpu_disable.map(|(a, _)| a));
+            regs.extend(port.pads.iter().map(|p| p.0));
         }
         regs.extend(p.ppsout.iter().map(|o| o.0));
         // the baud rate registers the EUSART model reads from the stored bytes (not unmodelled)
@@ -1121,6 +1129,7 @@ impl Periph {
         regs.extend(p.adc.iter().flat_map(adc::Adc::regs));
         // those of the Q41 I2C modules
         regs.extend(p.i2cqs.iter().flat_map(I2cQ::regs));
+        regs.extend(p.i2c_pps.iter().filter(|pp| p.i2cqs.iter().any(|q| q.num == pp.num)).flat_map(|pp| [pp.scl_in, pp.sda_in]));
         // and those of the CCPs
         regs.extend(p.ccps.iter().flat_map(|c| [c.rl, c.rh].into_iter().chain(c.cap)));
         regs.extend(match p.ccptmrs { ccp::TmrSel::Q10(a) => [a, None], ccp::TmrSel::K22(a, b) => [Some(a), Some(b)] }.into_iter().flatten());
@@ -2967,8 +2976,15 @@ impl Periph {
         for q in &mut self.mssps {
             q.sync(&mut m.mem, Some(&self.drive), now, ev, &mut self.spi_tx, &mut self.i2c_log, &mut self.notes);
         }
-        for q in &mut self.i2cqs {
-            q.sync(m, now, ev, &mut self.i2c_log, &mut self.notes);
+        for i in 0..self.i2cqs.len() {
+            if self.i2cqs[i].en(m) {
+                self.i2cqs[i].lines = self.i2cq_lines(m, self.i2cqs[i].num, now);
+            }
+            self.i2cqs[i].sync(m, now, ev, &mut self.i2c_log, &mut self.notes);
+            if std::mem::take(&mut self.i2cqs[i].check) {
+                let faults = self.i2cq_faults(m, &self.i2cqs[i], now);
+                self.notes.extend(faults);
+            }
         }
         if let Some(n) = &mut self.nvm
             && let Some(e) = n.sync(m, now)
@@ -3338,6 +3354,11 @@ impl Periph {
                     }
                 }
             }
+            // LATx is not on a pin of the Q41 I2C module, which releases it while it sends nothing
+            if self.q41 && matches!(m.mem[reg] & 0x7F, I2C1_SCL | I2C1_SDA) {
+                state.high |= 1 << bit;
+                state.od |= 1 << bit;
+            }
             for (k, u) in self.uarts.iter().enumerate() {
                 if self.uart_pins[k].1 == code && u.tx_level(&m.mem, now).is_some() {
                     state.uart[k] |= 1 << bit;
@@ -3367,7 +3388,9 @@ impl Periph {
         }
         state.output |= state.uart.iter().fold(0, |a, b| a | b);
         let weak = if p.wpu_disable.is_some_and(|(a, mask)| m.mem[a] & mask != 0) { 0 } else { p.wpu.map_or(0, |a| m.mem[a]) & !state.output };
-        state.weak = weak | self.pullup.get(i).copied().unwrap_or(0);
+        // PU of RxyI2C (DS40002214G 19.14.9) stands in for WPUx, also on an open-drain output [A202]
+        let pads = p.pads.iter().fold(0, |w, &(a, bit)| if m.mem[a] & 0x30 != 0 { w | bit } else { w });
+        state.weak = weak | pads | self.pullup.get(i).copied().unwrap_or(0);
         state
     }
 
@@ -3457,6 +3480,92 @@ impl Periph {
             else { return None };
         let i = self.ports.iter().position(|p| p.letter == b'A' + (pin >> 3 & 7))?;
         Some((i, 1u8 << (pin & 7)))
+    }
+
+    /// SCL and SDA of the Q41 I2C module `num`: (`"SCL"` or `"SDA"`, its input register and name, its RxyPPS code, the port index and bit it selects).
+    fn i2cq_signals(&self, m: &DataMem, num: u8) -> impl Iterator<Item = (&'static str, usize, &str, u8, Option<(usize, u8)>)> {
+        let on = |pin: Option<(usize, u8)>| pin.filter(|&(i, bit)| m.implemented[self.ports[i].port] & bit != 0);
+        self.i2c_pps.iter().find(|pp| pp.num == num).map(|pp| [
+            ("SCL", pp.scl_in, pp.scl_name.as_str(), pp.scl_code, on(self.i2c_pin(m, num, true))),
+            ("SDA", pp.sda_in, pp.sda_name.as_str(), pp.sda_code, on(self.i2c_pin(m, num, false))),
+        ]).into_iter().flatten()
+    }
+
+    fn analog(&self, m: &DataMem, i: usize, bit: u8) -> bool {
+        self.ports[i].ansel.is_some_and(|a| m.mem[a] & bit != 0)
+    }
+
+    /// The RxyPPS register of a pin.
+    fn output_select(&self, i: usize, bit: u8) -> Option<usize> {
+        self.ppsout.iter().find(|&&(_, port, b)| port == i && 1 << b == bit).map(|o| o.0)
+    }
+
+    /// Something holds a line of an idle bus low: a `[[pin]]` drive, or the program through a pin that the I2C module is not on (`code` is the
+    /// module's). The bus itself has pull-ups. This runs every cycle of a transfer.
+    fn held_low(&self, m: &DataMem, i: usize, bit: u8, code: u8, now: u64) -> bool {
+        if self.drive.mask(i, now) & !self.drive.level(i, now) & bit != 0 {
+            return true;
+        }
+        match self.output_select(i, bit).map_or(0, |reg| m.mem[reg] & 0x7F) {
+            c if c == code => false,
+            0 => (m.mem[self.ports[i].tris] | m.mem[self.ports[i].lat]) & bit == 0,
+            _ => {
+                let (driven, level) = self.port_physical(i, m, now);
+                driven & !level & bit != 0
+            }
+        }
+    }
+
+    /// `[A200]` of `i2cq.rs`.
+    fn i2cq_lines(&self, m: &DataMem, num: u8, now: u64) -> Lines {
+        let mut lines = Lines { high: true, joined: true };
+        for (_, _, _, code, pin) in self.i2cq_signals(m, num) {
+            let input = pin.filter(|&(i, bit)| !self.analog(m, i, bit));
+            lines.high &= input.is_some_and(|(i, bit)| !self.held_low(m, i, bit, code, now));
+            lines.joined &= input.and_then(|(i, bit)| self.output_select(i, bit)).is_some_and(|reg| m.mem[reg] & 0x7F == code);
+        }
+        lines
+    }
+
+    /// What keeps the pins of the Q41 I2C module `q` from working, or is not as the data sheet asks.
+    fn i2cq_faults(&self, m: &DataMem, q: &I2cQ, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, input, inname, code, pin) in self.i2cq_signals(m, q.num) {
+            let n = format!("I2C{}", q.num);
+            let Some((i, bit)) = pin else {
+                out.push(format!("{n}: {inname} is {:#04x}, which is no pin of this part: no Start goes out and no address is heard", m.mem[input]));
+                continue;
+            };
+            let l = self.ports[i].letter as char;
+            let pin = format!("R{l}{}", bit.trailing_zeros());
+            if self.analog(m, i, bit) {
+                out.push(format!("{n}: {name} on {pin} is analog (ANSEL{l}) and reads 0: no Start goes out and no address is heard"));
+            } else if self.held_low(m, i, bit, code, now) {
+                let then = if q.host(m) { "a Start waits until it is high" } else { "the script goes on, a real host could not start" };
+                out.push(format!("{n}: {name} ({pin}) is held low: {then}"));
+            }
+            let selected = self.output_select(i, bit).map(|reg| m.mem[reg] & 0x7F);
+            if selected != Some(code) {
+                let why = selected.map_or_else(|| "which has no output".into(), |v| format!("but {pin}PPS is {v:#04x} and not {code:#04x} ({n} {name})"));
+                out.push(format!("{n}: {inname} takes {name} from {pin}, {why}: the module and the bus do not hear each other"));
+                continue;
+            }
+            if self.ports[i].odcon.is_some_and(|a| m.mem[a] & bit == 0) {
+                out.push(format!("{n}: {pin} is not open-drain (ODCON{l}); the data sheet requires it for {name} (DS40002214 36.3.2). The simulator goes on, a real bus may not"));
+            }
+            if m.mem[self.ports[i].tris] & bit != 0 {
+                out.push(format!("{n}: {pin} is an input (TRIS{l}); the data sheet asks for an output for {name} (DS40002214 36.3.2). The simulator goes on, a real bus may not"));
+            }
+            if let Some(v) = self.ports[i].pads.iter().find(|p| p.1 == bit).map(|p| m.mem[p.0]) {
+                if v >> 6 == 2 {
+                    out.push(format!("{pin}I2C: SLEW = 10 is reserved (DS40002214 19.14.9)"));
+                }
+                if v >> 4 & 3 == 3 && !q.fme(m) {
+                    out.push(format!("{pin}I2C: PU = 11 is reserved with FME = 0 (DS40002214 19.14.9)"));
+                }
+            }
+        }
+        out
     }
 
     /// An outside device (a `[[pin]]` drive) holds SCL of MSSP `num` low at cycle `now`: the pin the module's clock input selects.
