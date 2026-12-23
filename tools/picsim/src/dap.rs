@@ -200,22 +200,36 @@ impl Target {
         target!(self, m, &mut m.debugger)
     }
     fn write_bytes(&mut self, places: &[u32], bytes: &[u8]) {
-        target!(self, m, {
-            for (&a, &b) in places.iter().zip(bytes) {
-                m.cpu.write(a, b);
-            }
-            m.cpu.settle();
-        })
+        self.by_hand(|t| {
+            target!(t, m, {
+                for (&a, &b) in places.iter().zip(bytes) {
+                    m.cpu.write(a, b);
+                }
+                m.cpu.settle();
+            })
+        });
+    }
+    /// The user's own access: the registers without a model that it touches are not the program's.
+    fn by_hand(&mut self, access: impl FnOnce(&mut Self)) {
+        let used = self.core().unmodelled().clone();
+        access(self);
+        match self {
+            Self::P18(m) => m.cpu.m.unmodelled = used,
+            Self::P16(m) => m.cpu.unmodelled = used,
+            Self::Ds(m) => m.cpu.unmodelled = used,
+        }
     }
     /// A register at `places` becomes `bytes`, written as the program would: on a dsPIC a word at a time, otherwise the high byte
     /// first, which goes into a buffer where a register has one (`TMR1H`) until the low byte is written.
     fn write_register(&mut self, places: &[u32], bytes: &[u8]) {
-        if let Self::Ds(m) = self {
-            for (a, b) in places.as_chunks::<2>().0.iter().zip(bytes.as_chunks::<2>().0).rev() {
-                m.cpu.wr16(a[0] as u16, u16::from_le_bytes([b[0], b[1]]));
-            }
-            m.cpu.settle();
-            return;
+        if matches!(self, Self::Ds(_)) {
+            return self.by_hand(|t| {
+                let Self::Ds(m) = t else { return };
+                for (a, b) in places.as_chunks::<2>().0.iter().zip(bytes.as_chunks::<2>().0).rev() {
+                    m.cpu.wr16(a[0] as u16, u16::from_le_bytes([b[0], b[1]]));
+                }
+                m.cpu.settle();
+            });
         }
         let (mut places, mut bytes) = (places.to_vec(), bytes.to_vec());
         places.reverse();
@@ -450,9 +464,8 @@ struct Adapter {
     /// The structures and arrays shown since the program stopped, each at its address (never a frame offset).
     nodes: Vec<Item>,
     registers: Registers,
-    /// The notes and registers the Debug Console has had, and how many notes there were at the last look.
+    /// The notes and registers the Debug Console has had.
     told: BTreeSet<String>,
-    seen: usize,
 }
 /// The description of `part` (`18F27Q10`, also with `PIC` before it) in the folder `root`: the file of that name, or else of that
 /// name in capitals, as those that come with the simulator are.
@@ -1098,10 +1111,11 @@ impl Adapter {
     /// it used since the last stop.
     fn tell(&mut self, stopped: bool) {
         let Some(core) = self.target.as_ref().map(Target::core) else { return };
-        if stopped || core.notes().len() != self.seen {
-            self.seen = core.notes().len();
-            let new: Vec<&String> = core.notes().iter().filter(|n| self.told.insert((*n).clone())).collect();
-            self.points.output.extend(new.into_iter().map(|n| json!({"category":"console", "output":format!("note: {n}\n")})));
+        // looked at after every batch of instructions; a note can also go away, so their number tells nothing
+        let new: Vec<String> = core.notes().iter().filter(|n| !self.told.contains(*n)).cloned().collect();
+        for n in new {
+            self.points.output.push(json!({"category":"console", "output":format!("note: {n}\n")}));
+            self.told.insert(n);
         }
         if stopped {
             let new: Vec<&str> = core.unmodelled().iter().filter(|n| self.told.insert((*n).clone())).map(String::as_str).collect();
@@ -1854,6 +1868,38 @@ mod tests {
             assert_eq!(show(&mut a, "TMR1 > 0x12F0"), "true", "{part}: TMR1 in an expression");
             assert!(show(&mut a, "TMR1").contains(&format!("(0x{now:04X})")), "{part}: {} in Watch", show(&mut a, "TMR1"));
         }
+    }
+
+    #[test]
+    fn a_register_set_by_hand_is_not_told_as_the_program_s() {
+        let mut a = session("xc8_types_q10.elf", "18F27Q10");
+        let Some(Target::P18(m)) = &mut a.target else { panic!() };
+        let clkrcon = m.dev.find_sfr("CLKRCON").unwrap().addr; // no model
+        a.target.as_mut().unwrap().write_bytes(&[clkrcon], &[0x80]);
+        a.tell(true);
+        assert!(!a.points.output.iter().any(|o| o.to_string().contains("CLKRCON")), "{:?}", a.points.output);
+        // the program uses it: now it is told
+        let Some(Target::P18(m)) = &mut a.target else { panic!() };
+        m.cpu.write(clkrcon, 0);
+        a.tell(true);
+        assert!(a.points.output.iter().any(|o| o.to_string().contains("CLKRCON")), "{:?}", a.points.output);
+    }
+
+    #[test]
+    fn a_note_that_comes_as_another_goes_is_told_at_once() {
+        let mut a = session("xc8_types_q10.elf", "18F27Q10");
+        let notes = |a: &mut Adapter, old: &str, new: &str| {
+            let Some(Target::P18(m)) = &mut a.target else { panic!() };
+            m.cpu.notes.remove(old);
+            m.cpu.notes.insert(new.into());
+            a.points.output.clear();
+            a.tell(false);
+            a.points.output.iter().map(Value::to_string).collect::<String>()
+        };
+        assert!(notes(&mut a, "", "first").contains("first"));
+        let told = notes(&mut a, "first", "second");
+        assert!(told.contains("second") && !told.contains("first"), "{told}");
+        assert_eq!(notes(&mut a, "second", "first"), "", "told before");
     }
 
     #[test]
