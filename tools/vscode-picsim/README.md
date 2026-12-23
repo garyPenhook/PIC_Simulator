@@ -1,28 +1,44 @@
 # Basil PIC Simulator Debugger
 
-A local VS Code launcher for `basil-sim-dap`. Build the simulator with
-`cargo build --release --workspace`, then set `basilSim.adapterPath` to the
-absolute path of `target/release/basil-sim-dap`.
+Debug PIC16, PIC18 and dsPIC33 firmware in VS Code without hardware. BASIC and C programs run in the PicSim simulator, with
+breakpoints, conditions and log messages, stepping, the call stack, typed variables, Watch, and every register of the part by
+peripheral and bit.
 
-Build a VSIX with `python3 scripts/package-vscode.py` in the simulator workspace.
-Install the resulting file through VS Code's **Extensions: Install from VSIX**.
-Alternatively, open this directory in an Extension Development Host.
+## Setup
 
-Compile firmware with `basil -g -O0 program.bas`; choose **Basil PIC Simulator**
-when creating a launch configuration and set `program` and `device`.
-Source breakpoints, step into/over/out, the call stack, typed variables,
-restart, and pause/continue use the simulator's existing debug information.
-The adapter also accepts XC8 ELF debug information. See `docs/DAP.md` in the
-simulator repository for supported requests and limitations.
+1. Install PicSim (a release, or build it from source). This extension uses its program `basil-sim-dap`.
+2. Set `basilSim.adapterPath` in Settings to the full path of `basil-sim-dap`.
+3. For `.bas` files install the *PIC BASIC* extension, or turn on `debug.allowBreakpointsEverywhere`. Otherwise VS Code does not
+   let you click breakpoints into them.
 
-A program from a PIC BASIC compiler that writes a COFF file (for example Positron8
-with `Declare Create_Coff = On`) needs no Basil build. Build it with that compiler,
-then launch the HEX; `device` may be left out because `prog.pbe` or `prog.asm` names the part:
+## Start
 
-    {
-      "type": "basil-sim", "request": "launch", "name": "Debug Positron program",
-      "program": "${workspaceFolder}/prog.hex", "stopOnEntry": true
-    }
+Build with debug information (`basil -g -O0 --keep-vars main.bas`, `xc8-cc ... -g -O0 main.c -o main.elf` or
+`cpic main.c --device 18F27Q10 -O0`) and add `.vscode/launch.json`:
 
-The `prog.cof` beside the HEX gives the lines and variables, and the BASIC source it
-names gives the routines and declared types.
+```json
+{
+  "version": "0.2.0",
+  "configurations": [{
+    "name": "Debug in the simulator",
+    "type": "basil-sim",
+    "request": "launch",
+    "program": "${workspaceFolder}/main.hex"
+  }]
+}
+```
+
+Press **F5**. The program stops at the reset vector; press **F5** again to run to your breakpoint.
+
+| Option | Meaning |
+|---|---|
+| `program` | HEX, ELF or COFF file (required) |
+| `device` | The part, such as `18F27Q10`; needed only when the program does not name it |
+| `stimulus` | TOML file with what happens on the pins, serial receivers and ADC |
+| `stopOnEntry` | `false` runs straight to the first breakpoint |
+| `preLaunchTask` | A task of `tasks.json` that builds the program first |
+
+After a change, stop (**Shift+F5**) and start again (**F5**): Restart runs the program that is already loaded.
+
+The full guide, with a first session, building before each start, expressions, registers and troubleshooting, is section 11 of the
+[manual](https://github.com/garyPenhook/PIC_Simulator/blob/main/docs/MANUAL.md#11-debugging-in-vs-code).

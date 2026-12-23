@@ -21,7 +21,7 @@ rules, datasheet citations, assumptions and known MDB differences.
 * `tools/picsim`: `basil-sim` CLI and `basil-sim-dap` stdio debug adapter.
   `tools/picsim-gui`: `pic-sim` egui debugger and board view.
   `tools/vscode-picsim`: local VS Code DAP launcher, packaged by
-  `scripts/package-vscode.py`; setup and protocol scope are in `DAP.md`.
+  `scripts/package-vscode.py`; setup and use are in `MANUAL.md` section 11, the protocol scope in `DAP.md`.
 * Unsupported SFR accesses produce diagnostics; `--strict` stops on them.
   Supported peripherals can still have explicitly diagnosed unsupported modes.
 

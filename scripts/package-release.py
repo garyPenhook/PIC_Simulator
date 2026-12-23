@@ -45,6 +45,7 @@ def main():
         for document in ('PicSim_Manual.pdf', 'MANUAL.md', 'DAP.md', 'FACTS-SIM.md',
                          'REGRESSION-2026-11-17.md', f'RELEASE-{version}.md'):
             shutil.copy2(ROOT / 'docs' / document, bundle / 'docs' / document)
+        shutil.copytree(ROOT / 'docs/images', bundle / 'docs/images')
         examples = bundle / 'examples'
         examples.mkdir()
         for example in ('blink_q10.bas', 'blink.stim.toml'):

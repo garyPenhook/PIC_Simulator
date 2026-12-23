@@ -35,6 +35,7 @@ def main():
     binaries = [ROOT / 'target/release' / (name + EXE) for name in ('basil-sim', 'pic-sim', 'basil-sim-dap')]
     devices = sorted((ROOT / 'devices').glob('*.toml'))
     documentation = [ROOT / 'docs' / name for name in ('PicSim_Manual.pdf', 'MANUAL.md', 'DAP.md', 'FACTS-SIM.md')]
+    pictures = sorted((ROOT / 'docs/images').glob('*.png'))
     for source in binaries + devices + documentation:
         if not source.is_file():
             raise SystemExit(f'Missing {source}; build the release workspace and manual first')
@@ -46,6 +47,8 @@ def main():
         copy_atomic(source, prefix / 'share/picsim/devices' / source.name, 0o644)
     for source in documentation:
         copy_atomic(source, prefix / 'share/doc/picsim' / source.name, 0o644)
+    for source in pictures:
+        copy_atomic(source, prefix / 'share/doc/picsim/images' / source.name, 0o644)
     print(f'Installed {len(devices)} device descriptions and {len(documentation)} documents')
 
 

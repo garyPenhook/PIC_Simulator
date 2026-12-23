@@ -75,8 +75,8 @@ target/release/pic-sim                      # graphical debugger
 ```
 
 Useful `basil-sim` options: `--max-cycles`, `--stim FILE`, `--bp SYMBOL`, `--trace FROM-TO`, `--fosc MHZ`, `--speed`.
-Run `basil-sim --help` for all of them. For VS Code debugging, install the VSIX and set `basilSim.adapterPath` to
-`basil-sim-dap` ([`docs/DAP.md`](docs/DAP.md)).
+Run `basil-sim --help` for all of them. For debugging in VS Code see
+[section 11 of the manual](docs/MANUAL.md#11-debugging-in-vs-code).
 
 ## Accuracy
 
@@ -91,7 +91,8 @@ Not all peripheral timing has been measured on silicon, and analogue behaviour i
 * [`docs/MANUAL.md`](docs/MANUAL.md) / [`docs/PicSim_Manual.pdf`](docs/PicSim_Manual.pdf) — user manual
 * [`docs/FACTS-SIM.md`](docs/FACTS-SIM.md) — modelled behaviour, assumptions and MDB differences
 * [`docs/DEVICE-FORMAT.md`](docs/DEVICE-FORMAT.md) — device description format
-* [`docs/DAP.md`](docs/DAP.md) — editor debugging
+* [Debugging in VS Code](docs/MANUAL.md#11-debugging-in-vs-code) — setup, first session, `launch.json`, troubleshooting
+* [`docs/DAP.md`](docs/DAP.md) — the debug adapter for other editors
 * [`docs/APP-PROBLEMS.md`](docs/APP-PROBLEMS.md) — open problems found in the 2026-11-29 review (dsPIC33 core, peripherals, timing, window)
 
 ## Layout

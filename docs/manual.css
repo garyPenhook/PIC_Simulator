@@ -27,4 +27,5 @@ pre code{background:none;padding:0}
 table{border-collapse:collapse;width:100%;margin:8pt 0;font:8.6pt "Noto Sans",sans-serif;break-inside:auto}
 tr{break-inside:avoid}th{background:#0b3d6e;color:#fff;text-align:left}
 th,td{border:1px solid #c5ccd4;padding:3pt 5pt;vertical-align:top}tbody tr:nth-child(even){background:#f4f6f8}
+img{max-width:100%;border:1px solid #c5ccd4}figure{margin:8pt 0}figcaption{font:8.6pt "Noto Sans",sans-serif;color:#444}
 hr{display:none}a{color:#0b3d6e;text-decoration:none}
