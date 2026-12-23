@@ -663,16 +663,15 @@ impl Adapter {
             "setBreakpoints" => {
                 let t = self.target()?;
                 let requested = PathBuf::from(string(&a["source"], "path")?);
-                let file = path(
-                    &requested.to_string_lossy(),
-                    &std::env::current_dir().map_err(|e| e.to_string())?,
-                );
+                // both names from the same folder: one that is not there stays as it is written, and must still be the same
+                let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                let file = path(&requested.to_string_lossy(), &cwd);
                 let actual = t
                     .debug()
                     .lines
                     .files
                     .iter()
-                    .find(|p| path(&p.to_string_lossy(), Path::new(".")) == file)
+                    .find(|p| path(&p.to_string_lossy(), &cwd) == file)
                     .cloned()
                     .unwrap_or(file.clone());
                 let mut addresses = Vec::new();
@@ -1381,6 +1380,39 @@ mod tests {
             assert_eq!(go(&mut a, "continue").2, ["0.1 10 1 0 ERR (-1)\n"], "{part}");
             // plain char is unsigned with XC8 and signed with XC-DSC
             assert_eq!(show(&mut a, "ch < 0"), if part.starts_with("DSPIC") { "true" } else { "false" }, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_breakpoint_is_set_in_a_program_whose_source_is_not_where_it_was_built() {
+        for (name, part) in EXPRS {
+            // the folder it was built in, replaced by one of the same length that does not exist
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/picsim/tests/data");
+            let mut elf = std::fs::read(data.join(name)).unwrap();
+            let mut moved = 0;
+            // XC-DSC writes a zero after every byte of its debug sections
+            for wide in [false, true] {
+                let bytes = |s: &str| s.bytes().flat_map(|b| [b, 0].into_iter().take(1 + usize::from(wide))).collect::<Vec<u8>>();
+                let (was, is) = (bytes("/home/gary/apps/picsim/"), bytes("/nowhere/at/all/picsim/"));
+                for i in 0..elf.len() - was.len() {
+                    if elf[i..].starts_with(&was) {
+                        elf[i..i + is.len()].copy_from_slice(&is);
+                        moved += 1;
+                    }
+                }
+            }
+            assert!(moved > 0, "{part}");
+            let dir = std::env::temp_dir().join(format!("picsim-dap-moved-{part}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), elf).unwrap();
+            let hex = Path::new(name).with_extension("hex");
+            std::fs::copy(data.join(&hex), dir.join(&hex)).unwrap();
+            let mut a = session(dir.join(name).to_str().unwrap(), part);
+            let _ = std::fs::remove_dir_all(&dir);
+            let r = set(&mut a, json!([{"line":17}]));
+            assert_eq!(r[0]["verified"], true, "{part}: {r}");
+            assert_eq!(go(&mut a, "continue").0, "breakpoint", "{part}");
+            assert_eq!(line(&mut a), 17, "{part}");
         }
     }
 
