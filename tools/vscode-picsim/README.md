@@ -1,6 +1,6 @@
 # Basil PIC Simulator Debugger
 
-Debug PIC16, PIC18 and dsPIC33 firmware in VS Code without hardware. BASIC and C programs run in the PicSim simulator, with
+Debug PIC16, PIC18 and dsPIC33 firmware in VS Code without hardware. C and BASIC programs run in the PicSim simulator, with
 breakpoints, conditions and log messages, stepping, the call stack, typed variables, Watch, and every register of the part by
 peripheral and bit.
 
@@ -8,13 +8,16 @@ peripheral and bit.
 
 1. Install PicSim (a release, or build it from source). This extension uses its program `basil-sim-dap`.
 2. Set `basilSim.adapterPath` in Settings to the full path of `basil-sim-dap`.
-3. For `.bas` files install the *PIC BASIC* extension, or turn on `debug.allowBreakpointsEverywhere`. Otherwise VS Code does not
-   let you click breakpoints into them.
 
 ## Start
 
-Build with debug information (`basil -g -O0 --keep-vars main.bas`, `xc8-cc ... -g -O0 main.c -o main.elf` or
-`cpic main.c --device 18F27Q10 -O0`) and add `.vscode/launch.json`:
+Build with debug information and add `.vscode/launch.json`:
+
+| Compiler | Command | `program` |
+|---|---|---|
+| MPLAB XC8 | `xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 main.c -o main.elf` | `main.elf` |
+| cpic | `cpic main.c --device 18F27Q10 -O0` | `main.hex` |
+| basil | `basil -g -O0 --keep-vars main.bas` | `main.hex` |
 
 ```json
 {
@@ -23,7 +26,7 @@ Build with debug information (`basil -g -O0 --keep-vars main.bas`, `xc8-cc ... -
     "name": "Debug in the simulator",
     "type": "basil-sim",
     "request": "launch",
-    "program": "${workspaceFolder}/main.hex"
+    "program": "${workspaceFolder}/main.elf"
   }]
 }
 ```
@@ -38,7 +41,8 @@ Press **F5**. The program stops at the reset vector; press **F5** again to run t
 | `stopOnEntry` | `false` runs straight to the first breakpoint |
 | `preLaunchTask` | A task of `tasks.json` that builds the program first |
 
-After a change, stop (**Shift+F5**) and start again (**F5**): Restart runs the program that is already loaded.
+After a change press **Ctrl+Shift+F5** (Restart): it runs the `preLaunchTask` and starts the new program. What the simulator has to
+say about the program, such as registers it does not model, is in the *Debug Console*.
 
 The full guide, with a first session, building before each start, expressions, registers and troubleshooting, is section 11 of the
 [manual](https://github.com/garyPenhook/PIC_Simulator/blob/main/docs/MANUAL.md#11-debugging-in-vs-code).

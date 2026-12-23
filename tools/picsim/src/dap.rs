@@ -14,7 +14,7 @@ use picsim::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -48,9 +48,13 @@ trait Core {
     fn frames(&self) -> Vec<Frame>;
     /// Every watched byte the last instruction changed.
     fn changes(&self) -> &[DataChange];
+    /// What the simulator has to say about the program: things that are not modelled, or that do not work on the part.
+    fn notes(&self) -> &BTreeSet<String>;
+    /// The registers without a model that the program used.
+    fn unmodelled(&self) -> &BTreeSet<String>;
 }
 macro_rules! core {
-    ($t:ty, $m:ident, $prog:expr, $mem:expr, |$low:pat_param| $count:expr) => {
+    ($t:ty, $m:ident, $prog:expr, $mem:expr, $unmodelled:expr, |$low:pat_param| $count:expr) => {
         impl Core for $t {
             fn debug(&self) -> &DebugInfo {
                 &self.debug
@@ -86,12 +90,19 @@ macro_rules! core {
             fn changes(&self) -> &[DataChange] {
                 &self.debugger.changes
             }
+            fn notes(&self) -> &BTreeSet<String> {
+                &self.cpu.notes
+            }
+            fn unmodelled(&self) -> &BTreeSet<String> {
+                let $m = self;
+                &$unmodelled
+            }
         }
     };
 }
-core!(Machine, m, m.cpu.prog, m.cpu.m.mem, |low| m.cpu.timer_count(low));
-core!(Machine16, m, m.cpu.prog, m.cpu.mem, |low| m.cpu.timer_count(low));
-core!(MachineDs, m, m.cpu.prog_b, m.cpu.mem, |_| None);
+core!(Machine, m, m.cpu.prog, m.cpu.m.mem, m.cpu.m.unmodelled, |low| m.cpu.timer_count(low));
+core!(Machine16, m, m.cpu.prog, m.cpu.mem, m.cpu.unmodelled, |low| m.cpu.timer_count(low));
+core!(MachineDs, m, m.cpu.prog_b, m.cpu.mem, m.cpu.unmodelled, |_| None);
 
 impl dyn Core + '_ {
     /// The whole data memory as the CPU reads it (`peek`: computed SFRs such as `PORTx` or a dsPIC UART status), for
@@ -271,16 +282,6 @@ impl Target {
         let pc = self.pc();
         self.bps().contains(&pc) && points.stops(self.core(), &Stop::Breakpoint(pc))
     }
-    fn reset(&mut self) -> Result<(), String> {
-        match self {
-            Self::P18(m) => {
-                m.reset();
-                Ok(())
-            }
-            Self::P16(m) => m.reset(),
-            Self::Ds(m) => m.reset(),
-        }
-    }
 }
 
 fn read_message(r: &mut impl BufRead) -> Result<Option<Value>, String> {
@@ -427,10 +428,6 @@ impl Points {
         }
         stops
     }
-    fn gates(&mut self) -> impl Iterator<Item = &mut Gate> {
-        let code = self.source.values_mut().flatten().chain(&mut self.instruction).map(|p| &mut p.gate);
-        code.chain(self.data.iter_mut().map(|p| &mut p.gate))
-    }
 }
 /// The counts of the breakpoints in `old` that `new` has again, unchanged.
 fn keep_counts(new: &mut [CodePoint], old: &[CodePoint]) {
@@ -453,13 +450,35 @@ struct Adapter {
     /// The structures and arrays shown since the program stopped, each at its address (never a frame offset).
     nodes: Vec<Item>,
     registers: Registers,
+    /// The notes and registers the Debug Console has had, and how many notes there were at the last look.
+    told: BTreeSet<String>,
+    seen: usize,
+}
+/// The description of `part` (`18F27Q10`, also with `PIC` before it) in the folder `root`: the file of that name, or else of that
+/// name in capitals, as those that come with the simulator are.
+fn device(part: &str, root: &Path) -> Result<devdesc::Device, String> {
+    let upper = part.to_ascii_uppercase();
+    let upper = upper.strip_prefix("PIC").unwrap_or(&upper);
+    let written = part.trim_start_matches("PIC");
+    let name = if root.join(format!("{written}.toml")).is_file() { written } else { upper };
+    let file = root.join(format!("{name}.toml"));
+    devdesc::Device::load(&file).map_err(|e| {
+        if !root.is_dir() {
+            format!("the device descriptions are not there: no folder {}", root.display())
+        } else if !file.exists() {
+            format!("unknown device {part}: there is no {name}.toml in {}", root.display())
+        } else {
+            format!("{}: {e}", file.display())
+        }
+    })
 }
 fn string<'a>(a: &'a Value, key: &str) -> Result<&'a str, String> {
     a[key]
         .as_str()
         .ok_or_else(|| format!("{key} must be a string"))
 }
-/// `dataBreakpointInfo`'s id: `address(hex):bytes:mask(hex)`. A mask other than FF watches only those bits of the byte.
+/// The bytes that `dataBreakpointInfo`'s id `address(hex):bytes:mask(hex)` watches. A mask other than FF watches only those bits
+/// of the byte.
 fn parse_data_id(id: &str, size: u32) -> Result<(u32, u32, u8), String> {
     let bad = || "unknown dataId".to_string();
     let mut it = id.split(':');
@@ -650,6 +669,38 @@ impl Adapter {
         let base = now.base(&i);
         Ok(at_address(i, base))
     }
+    /// The global variable or register that `name` means wherever the program is.
+    fn global(&self, name: &str) -> Result<Item, String> {
+        let t = self.target()?;
+        let e = Expr::compile(name, &Names { debug: t.debug(), dev: t.core().dev(), func: None, pc: None })?;
+        let now = Now { core: t.core(), frame: 0 };
+        let i = e.item(&now)?.ok_or("not a variable")?;
+        Ok(at_address(i, None))
+    }
+    /// The name that finds the global or register `v`, which `watched` says is at `place`, again in another session. That of a
+    /// `static` has its file: another file may have one of the same name, or get one in the next build.
+    fn lasting_name(&self, v: &Item, place: (u32, u32, u8)) -> Option<String> {
+        let d = self.target().ok()?.debug();
+        let mut statics = d.vars.iter().filter(|g| g.scope.is_none() && g.file_static && !g.rom && (g.addr..g.addr + g.bytes).contains(&place.0));
+        let with_file = statics.find_map(|g| {
+            let rest = v.name.strip_prefix(&g.name)?;
+            (rest.is_empty() || rest.starts_with(['.', '['])).then(|| d.full_name(g) + rest)
+        });
+        let name = with_file.unwrap_or_else(|| v.name.clone());
+        self.global(&name).and_then(|g| self.watched(&g)).is_ok_and(|w| w == place).then_some(name)
+    }
+    /// What a data breakpoint on `v` watches: the address, the number of bytes, and the bits when it is only some of one byte.
+    fn watched(&self, v: &Item) -> Result<(u32, u32, u8), String> {
+        let p = self.target()?.core().data_places(v, None)?;
+        if p.windows(2).any(|w| w[1] != w[0] + 1) {
+            return Err("the variable crosses a memory bank".to_string());
+        }
+        Ok(match (&v.ty.form, v.bits) {
+            (Form::Bit { bit }, _) => (p[0], 1, 1 << (bit & 7)),
+            (_, Some((lsb, width))) if width > 0 && lsb % 8 + width <= 8 && lsb / 8 < v.ty.bytes => (p[0] + lsb / 8, 1, (((1u32 << width) - 1) << (lsb % 8)) as u8),
+            _ => (p[0], v.ty.bytes, 0xFF),
+        })
+    }
     fn launch(&mut self, a: &Value) -> Result<Value, String> {
         if self.target.is_some() {
             return Err("disconnect before launching another program".into());
@@ -684,9 +735,7 @@ impl Adapter {
             .unwrap_or_else(|| {
                 devdesc::devices_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices"))
             });
-        let dev =
-            devdesc::Device::load(&root.join(format!("{}.toml", part.trim_start_matches("PIC"))))
-                .map_err(|e| e.to_string())?;
+        let dev = device(part, &root)?;
         let mut t = if dev.device.family == "pic18" {
             Target::P18(Machine::new(dev)?)
         } else if dev.device.family == "dspic33" {
@@ -709,8 +758,10 @@ impl Adapter {
             target!(&mut t, m, m.load_cof(&cof))?;
         }
         if let Some(stim) = a["stimulus"].as_str() {
-            let text = std::fs::read_to_string(path(stim, &cwd)).map_err(|e| e.to_string())?;
-            target!(&mut t, m, m.load_stimulus(&text))?;
+            let stim = path(stim, &cwd);
+            let named = |e: String| format!("stimulus file {}: {e}", stim.display());
+            let text = std::fs::read_to_string(&stim).map_err(|e| named(e.to_string()))?;
+            target!(&mut t, m, m.load_stimulus(&text)).map_err(named)?;
         }
         self.registers = Registers::new(t.core().dev());
         self.target = Some(t);
@@ -737,7 +788,7 @@ impl Adapter {
                 Ok(
                     json!({"supportsConfigurationDoneRequest":true, "supportsSteppingGranularity":true,
                           "supportsInstructionBreakpoints":true, "supportsEvaluateForHovers":true,
-                          "supportsRestartRequest":true, "supportsTerminateRequest":true, "supportsLoadedSourcesRequest":true,
+                          "supportsTerminateRequest":true, "supportsLoadedSourcesRequest":true,
                           "supportsSetVariable":true, "supportsDataBreakpoints":true, "supportsConditionalBreakpoints":true,
                           "supportsHitConditionalBreakpoints":true, "supportsLogPoints":true}),
                 )
@@ -910,21 +961,14 @@ impl Adapter {
                     Some(r) => self.find(r, name),
                     None => self.expression_item(name, a),
                 };
-                let id = found.and_then(|v| {
-                    let p = self.target()?.core().data_places(&v, None)?;
-                    if p.windows(2).any(|w| w[1] != w[0] + 1) {
-                        return Err("the variable crosses a memory bank".to_string());
+                Ok(match found.and_then(|v| Ok((self.watched(&v)?, v))) {
+                    Ok(((at, len, mask), v)) => {
+                        // A global or a register goes by its name: the editor keeps the breakpoint for the next session, also of a
+                        // program built again, where the variable may be elsewhere. A local's address means something only now.
+                        let lasting = self.lasting_name(&v, (at, len, mask));
+                        let id = lasting.as_ref().map_or_else(|| format!("{at:x}:{len}:{mask:x}"), |n| format!("={n}"));
+                        json!({"dataId":id, "description":v.name, "accessTypes":["write"], "canPersist":lasting.is_some()})
                     }
-                    // some bits of one byte, or whole bytes
-                    let (at, len, mask) = match (&v.ty.form, v.bits) {
-                        (Form::Bit { bit }, _) => (p[0], 1, 1u32 << (bit & 7)),
-                        (_, Some((lsb, width))) if width > 0 && lsb % 8 + width <= 8 && lsb / 8 < v.ty.bytes => (p[0] + lsb / 8, 1, ((1 << width) - 1) << (lsb % 8)),
-                        _ => (p[0], v.ty.bytes, 0xFF),
-                    };
-                    Ok((format!("{at:x}:{len}:{mask:x}"), v.name))
-                });
-                Ok(match id {
-                    Ok((id, name)) => json!({"dataId":id, "description":name, "accessTypes":["write"], "canPersist":false}),
                     Err(e) => json!({"dataId":Value::Null, "description":e}),
                 })
             }
@@ -942,7 +986,11 @@ impl Adapter {
                     let parsed = if b["accessType"].as_str().is_some_and(|t| t != "write") {
                         Err("only write access can be watched".to_string())
                     } else {
-                        parse_data_id(b["dataId"].as_str().unwrap_or(""), size)
+                        let id = b["dataId"].as_str().unwrap_or("");
+                        match id.strip_prefix('=') {
+                            Some(name) => self.global(name).and_then(|v| self.watched(&v)),
+                            None => parse_data_id(id, size),
+                        }
                     };
                     let point = parsed.and_then(|(addr, len, mask)| {
                         // One that was there stays as it is, with its count: the editor sends the whole list again whenever one
@@ -950,7 +998,10 @@ impl Adapter {
                         let was = self.points.data.iter().find(|o| (o.addr, o.len, o.mask) == (addr, len, mask) && o.gate.is_of(b));
                         let gate = match was {
                             Some(o) => o.gate.clone(),
-                            None => Gate::new(b, &names)?.freeze(base)?,
+                            None => Gate::new(b, &names).and_then(|g| g.freeze(base)).map_err(|e| match names.func {
+                                None => format!("{e}; no routine is active here: set a condition on a local again when its routine is"),
+                                Some(_) => e,
+                            })?,
                         };
                         Ok(DataPoint { addr, len, mask, gate })
                     });
@@ -1036,18 +1087,27 @@ impl Adapter {
                 self.running = None;
                 Ok(json!({}))
             }
-            "restart" => {
-                self.target.as_mut().ok_or("launch first")?.reset()?;
-                self.running = None;
-                self.nodes.clear();
-                self.points.gates().for_each(Gate::reset);
-                Ok(json!({}))
-            }
             "disconnect" | "terminate" => {
                 self.running = None;
                 Ok(json!({}))
             }
             _ => Err(format!("unsupported request: {command}")),
+        }
+    }
+    /// Put the notes that are new into the Debug Console, and when the program has `stopped` also the registers without a model that
+    /// it used since the last stop.
+    fn tell(&mut self, stopped: bool) {
+        let Some(core) = self.target.as_ref().map(Target::core) else { return };
+        if stopped || core.notes().len() != self.seen {
+            self.seen = core.notes().len();
+            let new: Vec<&String> = core.notes().iter().filter(|n| self.told.insert((*n).clone())).collect();
+            self.points.output.extend(new.into_iter().map(|n| json!({"category":"console", "output":format!("note: {n}\n")})));
+        }
+        if stopped {
+            let new: Vec<&str> = core.unmodelled().iter().filter(|n| self.told.insert((*n).clone())).map(String::as_str).collect();
+            if !new.is_empty() {
+                self.points.output.push(json!({"category":"console", "output":format!("note: unmodelled SFRs touched: {}\n", new.join(" "))}));
+            }
         }
     }
     fn advance(&mut self) -> Option<(&'static str, String)> {
@@ -1108,6 +1168,9 @@ fn main() {
         std::process::exit(2);
     }
 }
+fn send_output(wire: &mut Wire<impl Write>, adapter: &mut Adapter) -> Result<(), String> {
+    adapter.points.output.drain(..).try_for_each(|body| wire.event("output", body)).map_err(|e| e.to_string())
+}
 fn serve() -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(32);
     std::thread::spawn(move || {
@@ -1132,6 +1195,7 @@ fn serve() -> Result<(), String> {
         seq: 0,
     };
     let mut adapter = Adapter::default();
+    let mut ended = false; // `terminated` has been sent
     loop {
         let message = if adapter.running.is_some() {
             rx.try_recv().map_err(|e| match e {
@@ -1147,16 +1211,31 @@ fn serve() -> Result<(), String> {
                     continue;
                 }
                 let command = req["command"].as_str().unwrap_or("");
-                let result = adapter.request(command, &req["arguments"]);
+                let result = if ended && matches!(command, "configurationDone" | "continue" | "next" | "stepIn" | "stepOut" | "pause") {
+                    Err("the session has ended".into())
+                } else {
+                    adapter.request(command, &req["arguments"])
+                };
                 let ok = result.is_ok();
                 wire.response(&req, result).map_err(|e| e.to_string())?;
                 if ok {
+                    if matches!(command, "configurationDone" | "pause") {
+                        adapter.tell(true);
+                        send_output(&mut wire, &mut adapter)?;
+                    }
                     match command {
                         "launch" => wire.event("initialized", json!({})),
                         "configurationDone" if adapter.stop_on_entry => wire.event("stopped", json!({"reason":"entry", "threadId":1,"allThreadsStopped":true})),
                         "configurationDone" => { adapter.nodes.clear(); adapter.running = Some(Running::Continue { start: Some(true) }); Ok(()) },
-                        "pause" | "restart" => wire.event("stopped", json!({"reason":if command == "restart" {"entry"} else {"pause"}, "threadId":1,"allThreadsStopped":true})),
-                        "disconnect" | "terminate" => { wire.event("terminated", json!({})).map_err(|e| e.to_string())?; break; },
+                        "pause" => wire.event("stopped", json!({"reason":"pause", "threadId":1,"allThreadsStopped":true})),
+                        // the editor says `disconnect` once it has seen the end, and waits for the answer
+                        "terminate" if !ended => { ended = true; wire.event("terminated", json!({})) },
+                        "disconnect" => {
+                            if !ended {
+                                wire.event("terminated", json!({})).map_err(|e| e.to_string())?;
+                            }
+                            break;
+                        }
                         _ => Ok(()),
                     }.map_err(|e| e.to_string())?;
                 }
@@ -1165,11 +1244,13 @@ fn serve() -> Result<(), String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        let was_running = adapter.running.is_some();
         let stopped = adapter.advance();
-        // the messages of the breakpoints passed on the way come before the stop
-        for body in adapter.points.output.drain(..) {
-            wire.event("output", body).map_err(|e| e.to_string())?;
+        if was_running {
+            adapter.tell(stopped.is_some());
         }
+        // the messages of the breakpoints passed on the way come before the stop
+        send_output(&mut wire, &mut adapter)?;
         if let Some((reason, description)) = stopped {
             wire.event("stopped", json!({"reason":reason,"description":description,"threadId":1,"allThreadsStopped":true})).map_err(|e| e.to_string())?;
         }
@@ -1259,16 +1340,13 @@ mod tests {
     }
 
     #[test]
-    fn hit_counts_count_only_true_conditions_and_start_again_at_a_restart() {
+    fn hit_counts_count_only_true_conditions() {
         for (name, part) in TYPES {
             let mut a = session(name, part);
             let bps = json!([{"line":35, "condition":"pt.x % 2 == 0", "hitCondition":"== 3"}]);
-            set(&mut a, bps.clone());
-            for _ in 0..2 {
-                go(&mut a, "continue");
-                assert_eq!(show(&mut a, "pt.x"), "12 (0x0C)", "{part}: 8, 10, 12");
-                a.request("restart", &json!({})).unwrap();
-            }
+            set(&mut a, bps);
+            go(&mut a, "continue");
+            assert_eq!(show(&mut a, "pt.x"), "12 (0x0C)", "{part}: 8, 10, 12");
         }
     }
 
@@ -1379,17 +1457,83 @@ mod tests {
     }
 
     #[test]
-    fn a_bit_field_is_watched_on_its_own_bits() {
+    fn a_data_breakpoint_on_a_global_lasts_and_one_on_a_local_does_not() {
         for (name, part) in TYPES {
             let mut a = session(name, part);
+            set(&mut a, json!([{"line":35}]));
+            go(&mut a, "continue");
+            let info = |a: &mut Adapter, what: Value| a.request("dataBreakpointInfo", &what).unwrap();
+            let global = info(&mut a, json!({"name":"pt.x"}));
+            assert_eq!((&global["dataId"], &global["canPersist"]), (&json!("=pt.x"), &json!(true)), "{part}");
+            let scope = info(&mut a, json!({"variablesReference":3, "name":"pt"}));
+            assert_eq!(scope["dataId"], "=pt", "{part}: from the list");
+            // the same bytes, by name and by address
+            for id in ["=pt.x", "=LATC", "=nosuch", "=pt.x + 1", "", "=", "zz:1:ff", "10:0:ff", "10:2:1", "ffffffff:1:ff"] {
+                let r = a.request("setDataBreakpoints", &json!({"breakpoints":[{"dataId":id}]})).unwrap();
+                assert_eq!(r["breakpoints"][0]["verified"], ["=pt.x", "=LATC"].contains(&id), "{part} {id}: {r}");
+            }
+        }
+        for (name, part) in EXPRS {
+            let mut a = session(name, part);
+            let late = a.request("setDataBreakpoints", &json!({"breakpoints":[{"dataId":"=total", "condition":"i == 1"}]})).unwrap();
+            let why = late["breakpoints"][0]["message"].as_str().unwrap_or("");
+            assert!(why.contains("unknown name i") && why.contains("no routine is active"), "{part}: {late}");
+            set(&mut a, json!([{"line":20}]));
+            go(&mut a, "continue");
+            let local = a.request("scopes", &json!({"frameId":1})).unwrap()["scopes"][0]["variablesReference"].clone();
+            let first = a.request("variables", &json!({"variablesReference":local})).unwrap()["variables"][0]["name"].clone();
+            let info = a.request("dataBreakpointInfo", &json!({"variablesReference":local, "name":first})).unwrap();
+            assert_eq!(info["canPersist"], false, "{part}: {info}");
+            assert!(info["dataId"].as_str().is_some_and(|i| !i.starts_with('=')), "{part}: {info}");
+        }
+    }
+
+    #[test]
+    fn a_data_breakpoint_on_a_static_goes_with_its_file() {
+        for (name, part) in [("xc8_multi_q10.elf", "18F27Q10"), ("xc8_multi_p16.elf", "16F17146")] {
+            let mut a = session(name, part);
+            let r = a.request("setInstructionBreakpoints", &json!({"breakpoints":[]})).unwrap();
+            assert_eq!(r["breakpoints"], json!([]));
+            // in bump() of util.c, where `count` alone is that file's
+            let util = a.target().unwrap().debug().lines.source_files().iter().find(|f| f.ends_with("xc8_multi_util.c")).unwrap().to_path_buf();
+            a.request("setBreakpoints", &json!({"source":{"path":util}, "breakpoints":[{"line":15}]})).unwrap();
+            go(&mut a, "continue");
+            for (what, id) in [("count", "=(count@xc8_multi_util.c)"), ("count@xc8_multi_main.c", "=(count@xc8_multi_main.c)"), ("shared", "=shared")] {
+                let info = a.request("dataBreakpointInfo", &json!({"name":what})).unwrap();
+                assert_eq!((&info["dataId"], &info["canPersist"]), (&json!(id), &json!(true)), "{part}: {info}");
+                let r = a.request("setDataBreakpoints", &json!({"breakpoints":[{"dataId":id}]})).unwrap();
+                assert_eq!(r["breakpoints"][0]["verified"], true, "{part} {id}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_description_is_found_as_written_and_else_in_capitals() {
+        let dir = std::env::temp_dir().join(format!("basil-sim-dap-devices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/18F27Q10.toml");
+        for n in ["18F27Q10.toml", "my_part.toml"] {
+            std::fs::copy(&known, dir.join(n)).unwrap();
+        }
+        let found = ["18F27Q10", "PIC18F27Q10", "pic18f27q10", "my_part"].map(|p| device(p, &dir).is_ok());
+        let unknown = device("18F27Q11", &dir).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true; 4]);
+        assert!(unknown.contains("unknown device 18F27Q11"), "{unknown}");
+        assert!(device("18F27Q10", &dir).unwrap_err().contains("no folder"));
+    }
+
+    #[test]
+    fn a_bit_field_is_watched_on_its_own_bits() {
+        for (name, part) in TYPES {
             // `fl.a = 5; fl.b = 2;`: the write of a does not stop a watch on b
             for (field, others, value) in [("fl.a", "fl.b", "5"), ("fl.b", "fl.a", "2")] {
+                let mut a = session(name, part);
                 let id = a.request("dataBreakpointInfo", &json!({"name":field})).unwrap()["dataId"].clone();
                 a.request("setDataBreakpoints", &json!({"breakpoints":[{"dataId":id}]})).unwrap();
                 assert_eq!(go(&mut a, "continue").0, "data breakpoint", "{part} {field}");
                 assert!(show(&mut a, field).starts_with(value), "{part} {field} = {}", show(&mut a, field));
                 assert!(field != "fl.b" || show(&mut a, others).starts_with('5'), "{part}: b is written after a");
-                a.request("restart", &json!({})).unwrap();
             }
         }
     }
@@ -1464,12 +1608,13 @@ mod tests {
             // each of these is true in the program when it reaches done()
             let holds = ["st == ERR", "st < 0 && st != BAD", "f == 0.1", "f * 2 == 0.2", "f < 0.11 && f > 0.09", "fl.a == 1 && fl.b == 3 && fl.byte == 7", "m[1][2] == 12 && m[2][3] == 23", "cycles == 10", "Not (fl.a = 0)", "(Not fl.a) == 0"];
             for e in holds {
+                a = session(name, part);
                 let r = set(&mut a, json!([{"line":17, "condition":e}]));
                 assert_eq!(r[0]["verified"], true, "{part} {e}: {r}");
                 assert_eq!(go(&mut a, "continue").0, "breakpoint", "{part}: {e}");
                 assert_eq!(show(&mut a, "st"), "ERR (-1)", "{part}");
-                a.request("restart", &json!({})).unwrap();
             }
+            a = session(name, part);
             set(&mut a, json!([{"line":17, "logMessage":"{f} {cycles} {fl.a} {Not fl.a} {st}"}, {"line":17}]));
             assert_eq!(go(&mut a, "continue").2, ["0.1 10 1 0 ERR (-1)\n"], "{part}");
             // plain char is unsigned with XC8 and signed with XC-DSC
@@ -1671,7 +1816,7 @@ mod tests {
             }
             // a bit of a register can be watched
             let id = a.request("dataBreakpointInfo", &json!({"variablesReference":lat, "name":"LATC1"})).unwrap();
-            assert!(id["dataId"].as_str().unwrap().ends_with(":1:2"), "{part}: {id}");
+            assert_eq!((&id["dataId"], &id["canPersist"]), (&json!("=LATC.LATC1"), &json!(true)), "{part}");
             // the list says nothing while the program runs; its references are good again afterwards
             a.request("continue", &json!({"threadId":1})).unwrap();
             assert_eq!(a.request("variables", &json!({"variablesReference":r})).unwrap_err(), "notStopped");

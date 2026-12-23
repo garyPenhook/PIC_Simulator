@@ -158,11 +158,6 @@ impl Gate {
         self.hits = o.hits;
     }
 
-    /// A Reset starts the counts again.
-    pub fn reset(&mut self) {
-        self.hits = 0;
-    }
-
     /// The breakpoint is reached. Only a hit whose condition holds is counted. `show` gives a variable as text.
     pub fn reached(&mut self, m: &dyn Memory, show: &dyn Fn(&picsim::debuginfo::Item) -> String) -> Verdict {
         if let Some(c) = &self.condition {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end DAP sessions with real compiler DWARF for both PIC cores."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import queue
@@ -46,6 +47,7 @@ class Client:
         self.p.stdin.flush()
         reply = self.wait(lambda m: m.get('request_seq') == self.seq)
         assert reply['success'] == success, reply
+        self.failed = None if success else reply
         return reply.get('body', {})
     def event(self, event):
         return self.wait(lambda m: m.get('event') == event)['body']
@@ -128,6 +130,125 @@ Next
         c.close()
 
 
+def rebuilt(binary, basil, part, d, head):
+    '''The editor restarts a session by launching again, so a program built meanwhile is the one that runs.'''
+    src, hexfile = d / 'again.bas', d / 'again.hex'
+    def build(limit, more=''):
+        src.write_text(head + (f'Dim {more} As Byte\n' if more else '') + f'''Dim n As Byte
+{more + ' = 1' if more else ''}
+n = 0
+While n < {limit}
+    n = n + 1
+Wend
+''')
+        subprocess.run([str(basil), '-g', '-O0', '--keep-vars', str(src), '-o', str(hexfile)], check=True, capture_output=True)
+    def start(watch=()):
+        c = Client(binary)
+        assert not c.request('initialize', {'adapterID':'picsim'}).get('supportsRestartRequest'), 'a reset would run the old program'
+        c.request('launch', {'program':str(hexfile), 'device':part})
+        c.event('initialized')
+        again = c.request('setDataBreakpoints', {'breakpoints':[{'dataId':i} for i in watch]})['breakpoints']
+        c.request('configurationDone')
+        assert c.event('stopped')['reason'] == 'entry'
+        return c, again
+    def end(c):
+        # the adapter answers until the editor lets it go, and says once that the program has ended
+        c.request('terminate')
+        c.event('terminated')
+        c.request('threads')
+        for late in ['continue', 'pause']:
+            c.request(late, {'threadId':1}, success=False)
+        c.close()
+        assert not [m for m in c.pending if m.get('event') == 'stopped'], c.pending
+        assert not [m for m in c.pending if m.get('event') == 'terminated'], c.pending
+    def result(c):
+        c.request('continue', {'threadId':1})
+        assert 'Halt' in c.event('stopped')['description']
+        return c.request('evaluate', {'expression':'n'})['result'].split()[0]
+    build(5)
+    c, _ = start()
+    ids = [c.request('dataBreakpointInfo', {'name':name})['dataId'] for name in ['n', 'LATC']]
+    assert result(c) == '5'
+    end(c)
+    c, again = start(ids)
+    assert [b['verified'] for b in again] == [True, True], again
+    c.request('continue', {'threadId':1})
+    assert c.event('stopped')['reason'] == 'data breakpoint'
+    end(c)
+    build(3, 'before')
+    c, again = start(ids)
+    assert [b['verified'] for b in again] == [True, True], again
+    c.request('continue', {'threadId':1})
+    assert c.event('stopped')['reason'] == 'data breakpoint'
+    now = [c.request('evaluate', {'expression':e})['result'].split()[0] for e in ['before', 'n']]
+    assert now == ['1', '1'], ('it is on n where n is now, not on what is at its old address', now)
+    c.request('setDataBreakpoints', {'breakpoints':[]})
+    assert result(c) == '3'
+    end(c)
+
+
+def notes(binary, basil, part, d, head):
+    """What the simulator has to say about a program goes to the Debug Console, once in a run."""
+    src = d / 'notes.bas'
+    register = 'CLKRCON'
+    src.write_text(head + f'''Dim n As Byte
+{register} = 5
+n = 1
+{register} = 6
+n = 2
+''')
+    subprocess.run([str(basil), '-g', '-O0', '--keep-vars', str(src), '-o', str(d/'notes.hex')], check=True, capture_output=True)
+    c = Client(binary)
+    try:
+        c.request('initialize', {'adapterID':'picsim'})
+        c.request('launch', {'program':str(d/'notes.hex'), 'device':'18F16Q41' if part.startswith('18') else '16F18346'})
+        c.event('initialized')
+        c.request('configurationDone')
+        c.event('stopped')
+        told = [m['body']['output'] for m in c.pending if m.get('event') == 'output']
+        assert any(t.startswith('note: the ELF was built for') and part in t for t in told), 'before the first stop: ' + str(told)
+    finally:
+        c.close()
+    c = Client(binary)
+    try:
+        c.request('initialize', {'adapterID':'picsim'})
+        c.request('launch', {'program':str(d/'notes.hex'), 'device':part})
+        c.event('initialized')
+        c.request('configurationDone')
+        c.event('stopped')
+        for command in ['next'] * 4 + ['continue']:
+            c.request(command, {'threadId':1})
+            c.event('stopped')
+        told = [m['body']['output'] for m in c.pending if m.get('event') == 'output']
+        assert [t for t in told if register in t] == [f'note: unmodelled SFRs touched: {register}\n'], told
+    finally:
+        c.close()
+
+
+def wrong(binary, d, hexfile):
+    """A launch that cannot work names what is wrong."""
+    for arguments, words in [
+            ({'device':'18F99Q99'}, ['18F99Q99', 'devices']),
+            ({'device':'18F27Q10', 'devices':str(d/'nowhere')}, ['nowhere']),
+            ({'device':'18F27Q10', 'stimulus':str(d/'gone.toml')}, ['stimulus', 'gone.toml']),
+            ({'device':'18F27Q10', 'stimulus':str(d/'typo.toml')}, ['typo.toml', 'pinn'])]:
+        (d/'typo.toml').write_text('[[pinn]]\nport = "B"\n')
+        c = Client(binary)
+        try:
+            c.request('initialize', {'adapterID':'picsim'})
+            c.request('launch', {'program':str(hexfile), **arguments}, success=False)
+            said = c.failed['message']
+            assert all(w in said for w in words), (arguments, said)
+        finally:
+            c.close()
+    c = Client(binary)
+    try:
+        c.request('initialize', {'adapterID':'picsim'})
+        c.request('launch', {'program':str(hexfile), 'device':'pic18f27q10'})
+    finally:
+        c.close()
+
+
 def run(binary, basil, part):
     with tempfile.TemporaryDirectory(prefix='picsim-dap-') as directory:
         d = Path(directory)
@@ -188,7 +309,13 @@ value = value + 1
                 raise AssertionError(c.request('stackTrace', {'threadId':1}))
             assert 'Halt' in stopped['description'], stopped
             assert c.request('evaluate', {'expression':'value'})['result'].split()[0]=='3'
-            c.request('restart')
+        finally:
+            c.close()
+        c = Client(binary)
+        try:
+            c.request('initialize', {'adapterID':'picsim'})
+            c.request('launch', {'program':str(d/'dap.hex'), 'device':part})
+            c.request('configurationDone')
             assert c.event('stopped')['reason']=='entry'
             assert c.request('evaluate', {'expression':'cycles'})['result']=='0'
             bps = c.request('setInstructionBreakpoints', {'breakpoints':[{'instructionReference':call_address}]})
@@ -205,7 +332,12 @@ value = value + 1
 
         finally:
             c.close()
-        conditions(binary, basil, part, d, text[:text.index('Dim value')])
+        head = text[:text.index('Dim value')]
+        conditions(binary, basil, part, d, head)
+        rebuilt(binary, basil, part, d, head)
+        notes(binary, basil, part, d, head)
+        if part == '18F27Q10':
+            wrong(binary, d, d/'dap.hex')
         # A program that never halts must still respond to pause and disconnect.
         text = text[:text.index('Dim value')] + 'While True\nWend\n'
         src.write_text(text)
@@ -220,12 +352,12 @@ value = value + 1
             assert c.event('stopped')['reason']=='pause'
         finally:
             c.close()
-        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, restart, pause, conditions, log messages, arrays, registers')
+        print(f'PASS DAP {part}: source breakpoints, frames, variables, stepping, halt, pause, conditions, log messages, arrays, registers, rebuild, notes')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--adapter', type=Path, default=ROOT/'target/debug/basil-sim-dap')
     ap.add_argument('--basil', type=Path, default=ROOT.parent/'Basic_Compiler/target/release/basil')
     a = ap.parse_args()
-    for part in ['18F27Q10','16F17146']:
-        run(a.adapter, a.basil, part)
+    with ThreadPoolExecutor() as pool:  # the parts do not depend on each other
+        list(pool.map(lambda part: run(a.adapter, a.basil, part), ['18F27Q10', '16F17146']))

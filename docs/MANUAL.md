@@ -37,10 +37,10 @@ The workspace contains one simulation library and two programs that use it:
 
 | Program | Kind | Use it to |
 |---|---|---|
-| `pic-sim` | Window (egui) | Load a program, run it, step it by instruction or by BASIC or C source line, set breakpoints, watch registers, memory and variables, wire LEDs and an OLED display to pins, time code with a stopwatch |
+| `pic-sim` | Window (egui) | Load a program, run it, step it by instruction or by C or BASIC source line, set breakpoints, watch registers, memory and variables, wire LEDs and an OLED display to pins, time code with a stopwatch |
 | `basil-sim` | Command line | Run a program for a number of cycles or until it halts, then print variables, serial/SPI/I2C traffic, pin changes, LED history and the OLED picture; drive scripted tests and benchmarks |
 
-Both load the `.hex` file that the **basil** compiler writes, and both read the same **stimulus** file (a TOML file that says what the outside world does to the pins, serial receiver, ADC and so on). Both use the same simulated parts, so a result seen in one is the result in the other.
+Both load the `.hex` file that the compiler writes (MPLAB XC8, cpic, MPLAB XC-DSC or basil), and both read the same **stimulus** file (a TOML file that says what the outside world does to the pins, serial receiver, ADC and so on). Both use the same simulated parts, so a result seen in one is the result in the other.
 
 ## What "cycle exact" means
 
@@ -103,20 +103,23 @@ With no argument `pic-sim` opens empty; type a path or use *Browse hex/elf/cof�
 
 # 3. Preparing a program
 
-The simulator runs what **basil** produces, and C programs built with **MPLAB XC8** (section 3, *C programs from XC8*). To compile a BASIC program:
+The simulator runs the `.hex` file that a compiler writes, and takes the lines, routines and variables from the `.elf` of the same build. To build a C program for debugging:
 
 ```
-basil blink.bas            # writes blink.hex, blink.S, blink.map
-basil -g blink.bas         # also writes blink.elf: lines, variables, routines
-basil --dual blink.bas     # release build plus an unoptimised debug build (blink_debug.*)
+xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 blink.c -o blink.elf   # MPLAB XC8: blink.elf and blink.hex
+cpic blink.c --device 18F27Q10 -O0                                          # cpic: blink.hex and blink.elf
 ```
+
+`<pack>` is the folder of the device pack, for example `/opt/microchip/mplabx/<version>/packs/Microchip/PIC18F-Q_DFP/<version>`. Section 10 shows how to build for the dsPIC33 with MPLAB XC-DSC.
+
+A BASIC program is built with `basil -g blink.bas`, which writes `blink.hex`, `blink.elf` and the listing `blink.S`. Without `-g` there is no `blink.elf`. `basil --dual` writes a release build and an unoptimised debug build (`blink_debug.*`).
 
 Which files matter:
 
 | File | Needed? | What the simulator takes from it |
 |---|---|---|
 | `<name>.hex` | **Yes** | The program image, including configuration words and EEPROM contents |
-| `<name>.elf` | Recommended | Written by `basil -g`. Gives routines, the `__halt` address, global variables with their types, each routine's parameters and locals, and the address-to-BASIC-line map. It also names the part it was built for |
+| `<name>.elf` | Recommended | Written by the C compilers and by `basil -g`. Gives routines, global variables with their types, each routine's parameters and locals, the address-to-source-line map and, for a BASIC program, the `__halt` address. It also names the part it was built for |
 | `<name>.S` | Optional | The assembly listing. Gives code labels and variable addresses for `--dump`, `--bp`, `--until` and the Watch tab. If both an ELF and a listing exist, the listing's symbols win |
 
 Rules for finding the files:
@@ -135,16 +138,18 @@ Rules for finding the files:
 
 ## C programs from XC8
 
-A program built with MPLAB XC8 loads and runs like any other: the simulator executes the `.hex`. Build with `-g` to get the debug information in the `.elf`:
+A program built with MPLAB XC8 loads and runs like any other: the simulator executes the `.hex`. Its debug information is in the `.elf`:
 
 ```
-xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -g -O0 prog.c -o prog.elf
-xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -g -O0 main.c util.c -o prog.elf    # a program of several files
+xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 prog.c -o prog.elf
+xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 main.c util.c -o prog.elf    # a program of several files
 ```
 
-XC8 writes `prog.hex` beside `prog.elf`. Load either one, with `pic-sim` or `basil-sim`, as for a BASIC program (the part is read from the ELF). What you get:
+XC8 4.00 does not know the option `-g`: it prints a warning and builds the same program.
 
-| Feature | With `-g -O0` | Notes |
+XC8 writes `prog.hex` beside `prog.elf`. Load either one with `pic-sim` or `basil-sim`; the part is read from the ELF. What you get:
+
+| Feature | With `-O0` | Notes |
 |---|---|---|
 | Source pane, breakpoints on a C line, Line / Line over / Out, call stack with lines | Yes | `.c` files (and `.h` files that hold code) are source. The assembly XC8 generates (`prog.s`, `startup.s`) is not shown |
 | Routines by name | Yes | `--until`, `--bp`, the call stack. Library routines from XC8's own sources appear too |
@@ -165,7 +170,7 @@ XC8 writes `prog.hex` beside `prog.elf`. Load either one, with `pic-sim` or `bas
 
 **Stopping.** A C program has no `__halt`. `basil-sim` then runs for `--max-cycles` and prints a note. Use `--until ROUTINE` to stop when a routine is entered, for example a function your program calls when it is done; unlike basil's `__halt`, a routine entered by a call does stop the run. In the window, Run goes until a breakpoint or Pause.
 
-**Configuration bits** set with `#pragma config` arrive through the hex file, as for BASIC programs. Peripherals that the simulator does not model behave as in section 9 whatever language the program is in.
+**Configuration bits** set with `#pragma config` arrive through the hex file. Peripherals that the simulator does not model behave as in section 9 whatever language the program is in.
 
 ---
 
@@ -421,7 +426,7 @@ When LEDs or an OLED are wired, a strip along the bottom shows them. An LED is a
 
 ## Typical sessions
 
-**Find why a variable has the wrong value.** Build with `basil -g`, load, click the source line where the variable is set, Run to it, then Line / Line over and watch the Variables tab for orange entries.
+**Find why a variable has the wrong value.** Build with debug information (section 3), load, click the source line where the variable is set, Run to it, then Line / Line over and watch the Variables tab for orange entries.
 
 **Time a routine.** Breakpoints at its first and last line, Stopwatch as above.
 
@@ -512,16 +517,16 @@ The reason is `Halt`, `Cycles`, `Sleep` or `Breakpoint(address)`, followed by th
 **Breakpoint lines.** One for each hit of a `--bp` symbol, before the stop line:
 
 ```
-bp 1 T_LOOP cycles 1204 tos 0x0018 TMR0L 17 TMR0H 0
+bp 1 add_square cycles 23 tos 0x1010 TMR0L 0 TMR0H 255
 ```
 
 On a PIC18 the line also shows `TMR0L`/`TMR0H`; `tos` is the top of the return stack.
 
-**Dumps.** For `--dump T_R1:2,TMR0L`:
+**Dumps.** For `--dump total:2,count`:
 
 ```
-T_R1 = 1000  (E8 03)
-TMR0L = 17  (11)
+total = 55  (37 00)
+count = 5  (05)
 ```
 
 The decimal value is the little-endian combination of the bytes, followed by the bytes in memory order.
@@ -549,16 +554,16 @@ It gives the final state, the cycles lit out of the total, the number of changes
 
 ## Examples
 
-Run a program to its halt and print two variables:
+Run a C program until it enters its routine `done`, and print two variables (two bytes of `total`, one of `count`):
 
 ```
-basil-sim dist/test.hex --device 18F16Q41 --dump T_R1:2,T_R2
+basil-sim main.elf --until done --dump total:2,count
 ```
 
 Run with serial input and check the transmit text:
 
 ```
-basil-sim serial_rx.hex --device 18F27Q10 --stim serial_rx.stim.toml --dump SRX_B0,SRX_FERR
+basil-sim echo.elf --stim echo.stim.toml --until done --dump got
 ```
 
 Blink program for one second of simulated time, with LEDs described in the stimulus file (`--until` is given a symbol that does not occur, so the run is limited by `--max-cycles`: 16 000 000 cycles is one second at 64 MHz):
@@ -570,7 +575,7 @@ basil-sim tests/sim/blink_q10.hex --device 18F27Q10 --stim tests/sim/blink.stim.
 Measure cycles between two routines:
 
 ```
-basil-sim prog.hex --device 18F16Q41 --bp T_START,T_END --bp-max 2
+basil-sim main.elf --bp measure_start,measure_end --bp-max 2
 ```
 
 The two `bp` lines give the cycle counts; subtract them. Divide by `Fosc / 4` for time.
@@ -1045,23 +1050,12 @@ The simulator also runs one 16-bit part, the **dsPIC33CK64MC105**. Its core, its
 | Instruction cycle | Fosc / 4 | **Fosc / 2** (DS70005399D section 9.2) |
 | Highest clock (`--fosc`, `fosc_mhz`, the window's Fosc box) | 32 / 64 MHz | 200 MHz |
 | Part taken from the ELF | Yes | Yes, from an XC-DSC or basil ELF. A bare hex needs `--device DSPIC33CK64MC105` |
-| Source view, line stepping, Variables tab | With `basil -g` or XC8 `-g` | With XC-DSC `-g`. basil's dsPIC ELF has no debug information yet |
+| Source view, line stepping, Variables tab | With XC8, cpic or `basil -g` | With XC-DSC `-g` or cpic. basil's dsPIC ELF has no debug information yet |
 | Pins, Peripherals, Waves, Board, Watch and Debugger tabs; LEDs and OLED | Yes | **No** |
 | Stimulus sections | Section 7 | `[[pin]]`, `[[port]]`, `[[uart]]`, `[[adc]]` and `fosc_mhz` only |
 | `basil-sim --config` | PIC18 | Refused |
 
 ## Building a program
-
-**With basil.** Put `Device = dsPIC33CK64MC105` in the program. basil writes:
-
-| File | What the simulator takes from it |
-|---|---|
-| `prog.hex` | The program image and the configuration words. Each instruction is four bytes of the hex file, at twice its program address |
-| `prog.S` | The variables: one `.equ` line each, such as `.equ ECHO_GOT, 0x1047 ; got (1 bytes)` |
-| `prog.map` | The routines and labels, among them `__halt` |
-| `prog.elf` | The part. basil's dsPIC ELF has no debug sections, so `-g` adds no source lines or variables |
-
-A variable is named as the listing names it: the program's name and the variable's in capitals (`ECHO_GOT` for `got` in `Program Echo`), and a library's variables after the library (`SERIAL_RXBYTE`). Use those names with `--dump`, and the map's names (`__halt`, routine labels) with `--until` and `--bp`. Without an ELF, give the part: `basil-sim prog.hex --device DSPIC33CK64MC105`.
 
 **With MPLAB XC-DSC.** Build with `-g` and write the hex with the same device pack:
 
@@ -1083,6 +1077,17 @@ An XC16 ELF is read the same way (not tested).
 
 `--dump` takes a global's name (`--dump total:2`). Optimised builds may keep variables in registers, which the simulator does not follow. A C program has no `__halt`, so `basil-sim` runs it for `--max-cycles` unless `--until` names a routine.
 
+**With basil.** Put `Device = dsPIC33CK64MC105` in the program. basil writes:
+
+| File | What the simulator takes from it |
+|---|---|
+| `prog.hex` | The program image and the configuration words. Each instruction is four bytes of the hex file, at twice its program address |
+| `prog.S` | The variables: one `.equ` line each, such as `.equ ECHO_GOT, 0x1047 ; got (1 bytes)` |
+| `prog.map` | The routines and labels, among them `__halt` |
+| `prog.elf` | The part. basil's dsPIC ELF has no debug sections, so `-g` adds no source lines or variables |
+
+A variable is named as the listing names it: the program's name and the variable's in capitals (`ECHO_GOT` for `got` in `Program Echo`), and a library's variables after the library (`SERIAL_RXBYTE`). Use those names with `--dump`, and the map's names (`__halt`, routine labels) with `--until` and `--bp`. Without an ELF, give the part: `basil-sim prog.hex --device DSPIC33CK64MC105`.
+
 ## Running it from the command line
 
 `basil-sim` takes the options of section 6, with these differences:
@@ -1095,35 +1100,88 @@ An XC16 ELF is read the same way (not tested).
          4 0002EE  mov #4190,w15                      +1 W=0000 … 0000 105E SR=0000 CORCON=0020
   ```
 
-* A `--bp` line gives the hit number, the symbol, the cycle count and the stack pointer. basil's handler for `Interrupt T1()` is `__T1Interrupt` in the map:
+* A `--bp` line gives the hit number, the symbol, the cycle count and the stack pointer. For the routine `receive` of the program below:
 
   ```
-  $ basil-sim isr_timer1.hex --device DSPIC33CK64MC105 --bp __T1Interrupt
-  bp 1 __T1Interrupt cycles 127 sp 0x1008
+  bp 1 receive cycles 528 sp 0x100E
   ```
+
+  basil's handler for `Interrupt T1()` is `__T1Interrupt` in the map.
 
 * The report has the stop line, the `--dump` values, a `tx1:` … `tx3:` line for each UART that sent something, the notes, and the unmodelled SFRs the program touched. There are no `spi`, `i2c`, `pins`, `led` or `oled` lines.
 
-An example: a program that sends `Ready`, waits for one character and echoes it.
+An example: `echo33.c` sends `Ready`, waits for one character and echoes it.
+
+```c
+#include <xc.h>
+
+#pragma config FNOSC = FRC          /* 8 MHz, so FP is 4 MHz */
+#pragma config FWDTEN = ON_SW       /* the watchdog stays off */
+
+char got;
+
+static void send(char c)
+{
+    while (U1STAHbits.UTXBF)        /* the transmit buffer is full */
+        ;
+    U1TXREG = c;
+}
+
+static char receive(void)
+{
+    while (U1STAHbits.URXBE)        /* the receive buffer is empty */
+        ;
+    return U1RXREG;
+}
+
+static void done(void)
+{
+}
+
+int main(void)
+{
+    const char *s = "Ready\r\n";
+
+    ANSELBbits.ANSELB7 = 0;         /* RB7 is digital */
+    RPINR18bits.U1RXR = 39;         /* U1RX is RP39, pin RB7 */
+    RPOR3bits.RP38R = 1;            /* RP38, pin RB6, is U1TX */
+    U1BRG = 25;                     /* 4 MHz / (16 * 26) = 9615 baud */
+    U1MODEbits.UARTEN = 1;
+    U1MODEbits.UTXEN = 1;
+    U1MODEbits.URXEN = 1;
+
+    while (*s)
+        send(*s++);
+    got = receive();
+    send(got);
+    while (!U1STAbits.TRMT)         /* until the last bit is out */
+        ;
+    done();
+    while (1)
+        ;
+}
+```
+
+The stimulus file sends the character:
 
 ```toml
 # echo33.stim.toml
-fosc_mhz = 8        # the program runs the FRC at 8 MHz; needed for "5ms"
+fosc_mhz = 8        # the program runs the FRC at 8 MHz; needed for "10ms"
 [[uart]]
 port = 1
-at = "5ms"
+at = "10ms"
 bytes = "A"
 ```
 
 ```
-$ basil-sim echo33.hex --device DSPIC33CK64MC105 --stim echo33.stim.toml --dump ECHO_GOT
-stop: Halt  cycles: 33426  instructions: 16211
-ECHO_GOT = 65  (41)
+$ basil-sim echo33.elf --stim echo33.stim.toml --until done --dump got
+stop: Halt  cycles: 48372  instructions: 26839
+got = 65  (41)
 tx1: Ready\r\nA
 note: unmodelled SFRs touched: RPINR18 RPOR3
 ```
 
-The run reached `__halt`, so the exit status is 0. `RPINR18` and `RPOR3` are the pin routing (PPS) registers the serial library sets. They are plain storage here, because the UART model sends and receives characters, not pin levels.
+The run reached `done`, so the exit status is 0. `RPINR18` and `RPOR3` are the pin routing (PPS) registers. They are plain storage here, because the UART model sends and receives characters, not pin levels.
 
 ## The window
 
@@ -1209,9 +1267,9 @@ In random-program runs against MDB a few results and cycle counts still differ (
 
 # 11. Debugging in VS Code
 
-VS Code can run a program in the simulator the way it runs one in any other debugger: you click breakpoints into the source, press **F5**, step, and look at variables and registers. No hardware and no programmer are involved. This works for BASIC programs and for C programs from XC8, cpic and XC-DSC, on all the parts of section 4 and on the dsPIC33.
+VS Code can run a program in the simulator the way it runs one in any other debugger: you click breakpoints into the source, press **F5**, step, and look at variables and registers. No hardware and no programmer are involved. This works for C programs from XC8, cpic and XC-DSC and for BASIC programs, on all the parts of section 4 and on the dsPIC33.
 
-![A BASIC program stopped at a breakpoint: variables, Watch, call stack and log messages](images/vscode-breakpoint.png)
+![A C program stopped at a breakpoint: variables, Watch, call stack and log messages](images/vscode-breakpoint.png)
 
 Two pieces work together. The extension *Basil PIC Simulator Debugger* connects VS Code to the simulator, and the program `basil-sim-dap` is the simulator without a window. VS Code starts `basil-sim-dap` by itself; you only tell it once where it is.
 
@@ -1227,111 +1285,42 @@ You do this once.
    "basilSim.adapterPath": "C:\\picsim\\basil-sim-dap.exe"
    ```
 
-4. **For BASIC: allow breakpoints.** VS Code lets you click a breakpoint only into the languages that an extension has enabled for it. The *PIC BASIC* extension does that for `.bas` files. Without it, search the settings for *Allow Breakpoints Everywhere* and tick it (`"debug.allowBreakpointsEverywhere": true`). A `.c` file needs nothing.
-
 ## The first session
 
-Make a folder, open it in VS Code with **File** > **Open Folder…**, and put these three files into it.
+This session uses a small C program and MPLAB XC8. Make a folder, open it in VS Code with **File** > **Open Folder…**, and put these three files into it.
 
-`main.bas`:
+`main.c`:
 
-```
-Program Blink
-Device = 18F27Q10
-Clock = 64
+```c
+#include <xc.h>
+#include <stdint.h>
 
-Dim led As LATC.3
-Dim count As Byte
-Dim total As Word
+#pragma config FEXTOSC = OFF, RSTOSC = HFINTOSC_64MHZ, WDTE = OFF
 
-' Adds the squares 1, 4, 9 ... of count.
-Sub AddSquare(ByVal n As Byte)
-    Dim square As Word
-    square = n
-    square = square * n
-    total = total + square
-End Sub
+volatile uint8_t count;
+volatile uint16_t total;
 
-TRISC.3 = 0
-count = 0
-total = 0
-While count < 5
-    Inc(count)
-    AddSquare(count)
-    Toggle(led)
-Wend
-```
-
-`.vscode/tasks.json`, which builds the program:
-
-```json
+/* Adds the square of n to total: 1, 4, 9 ... */
+static void add_square(uint8_t n)
 {
-  "version": "2.0.0",
-  "tasks": [{
-    "label": "build for debugging",
-    "type": "process",
-    "command": "basil",
-    "args": ["-g", "-O0", "--keep-vars", "main.bas"],
-    "options": { "cwd": "${workspaceFolder}" },
-    "problemMatcher": {
-      "owner": "basil",
-      "fileLocation": ["autoDetect", "${workspaceFolder}"],
-      "pattern": {
-        "regexp": "^(.+?):(\\d+):(\\d+): (error|warning)\\[([^\\]]+)\\]: (.*)$",
-        "file": 1, "line": 2, "column": 3, "severity": 4, "code": 5, "message": 6
-      }
+    uint16_t square = (uint16_t)n * n;
+    total += square;
+}
+
+void main(void)
+{
+    TRISCbits.TRISC3 = 0;           /* an LED on RC3 */
+    while (count < 5) {
+        count++;
+        add_square(count);
+        LATCbits.LATC3 ^= 1;
     }
-  }]
+    while (1)
+        ;
 }
 ```
 
-`.vscode/launch.json`, which debugs it:
-
-```json
-{
-  "version": "0.2.0",
-  "configurations": [{
-    "name": "Debug main.bas in the simulator",
-    "type": "basil-sim",
-    "request": "launch",
-    "program": "${workspaceFolder}/main.hex",
-    "preLaunchTask": "build for debugging"
-  }]
-}
-```
-
-Then:
-
-1. Open `main.bas` and click into the margin left of line 14, `total = total + square`. A red dot appears.
-2. Press **F5**. VS Code builds the program and starts it. It stops at the reset vector, before the first line, so no line is marked yet.
-3. Press **F5** again. The program runs to line 14, which is now marked. The **Variables** view shows `n = 1` and `square = 1` under *Locals*, and `count` and `total` under *Globals*.
-4. Press **F10** a few times to go line by line, and **F11** on the line `AddSquare(count)` to go into the routine.
-5. Under *Watch*, press **+** and enter `total * 2`. It is computed again at every stop.
-6. Click the red dot to remove it and press **F5**. The program runs to its end. The call stack says `Halt; PC 0x20, cycles 172`, `total` is 55, and everything can still be looked at.
-7. Press **Shift+F5** to end the session.
-
-With the *PIC BASIC* extension there is a shorter way: **PIC BASIC: Debug in Simulator (basil-sim)** in the command palette (**Ctrl+Shift+P**) builds the open program and starts the session without `tasks.json` or `launch.json`. It uses `<program>.stim.toml` as the stimulus file when there is one.
-
-## Building for debugging
-
-The debugger needs the `.hex` and, for lines and variables, the debug information of the same build.
-
-| Compiler | Command | File to debug |
-|---|---|---|
-| basil | `basil -g -O0 --keep-vars main.bas` | `main.hex` |
-| XC8 | `xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -g -O0 main.c -o main.elf` | `main.elf` |
-| cpic | `cpic main.c --device 18F27Q10 -O0` | `main.hex` |
-| XC-DSC | the two commands of section 10, *Building a program* | `main.elf` |
-| A BASIC compiler that writes COFF | its own build, with the COFF file switched on | `main.hex` |
-
-* `-O0` keeps every line and routine as you wrote it. An optimised build also runs, but lines are merged, so stepping jumps about, and some variables are gone.
-* `--keep-vars` makes basil keep variables that nothing reads.
-* Keep the `.hex` and the `.elf` together. An `.elf` finds its `.hex` beside it or in a `dist/` folder there; a `.hex` finds its `.elf` (or `.cof`) beside it or one folder up.
-* Do not move the source after the build. The debug information holds its path, and a breakpoint in a copy somewhere else is not found.
-
-basil's programs for the dsPIC33 have no line information yet. They run, but only with registers and single instructions.
-
-For a C program with XC8, this `tasks.json` builds and puts the compiler's errors into the *Problems* view. Put the folder of your device pack after `-mdfp=`:
+`.vscode/tasks.json`, which builds the program and puts the compiler's errors into the *Problems* view. Put the folder of your device pack after `-mdfp=`:
 
 ```json
 {
@@ -1341,7 +1330,7 @@ For a C program with XC8, this `tasks.json` builds and puts the compiler's error
     "type": "process",
     "command": "xc8-cc",
     "args": ["-mcpu=18F27Q10", "-mdfp=/path/to/PIC18F-Q_DFP/<version>/xc8",
-             "-g", "-O0", "main.c", "-o", "main.elf"],
+             "-gdwarf-3", "-O0", "main.c", "-o", "main.elf"],
     "options": { "cwd": "${workspaceFolder}" },
     "problemMatcher": {
       "owner": "xc8",
@@ -1355,6 +1344,59 @@ For a C program with XC8, this `tasks.json` builds and puts the compiler's error
 }
 ```
 
+`.vscode/launch.json`, which debugs it:
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [{
+    "name": "Debug main.c in the simulator",
+    "type": "basil-sim",
+    "request": "launch",
+    "program": "${workspaceFolder}/main.elf",
+    "preLaunchTask": "build for debugging"
+  }]
+}
+```
+
+Then:
+
+1. Open `main.c` and click into the margin left of line 13, `total += square;`. A red dot appears.
+2. Press **F5**. VS Code builds the program and starts it. It stops at the reset vector, before the first line, so no line is marked yet.
+3. Press **F5** again. The program runs to line 13, which is now marked. The **Variables** view shows `n = 1` and `square = 1` under *Locals*, and `count` and `total` under *Globals*.
+4. Press **F10** a few times to go line by line, and **F11** on the line `add_square(count);` to go into the routine.
+5. Under *Watch*, press **+** and enter `total * 2`. It is computed again at every stop.
+6. Click the red dot to remove it and press **F5**. The program runs on in its last loop. Press **F6** to stop it there: `count` is 5 and `total` is 55.
+7. Change the `5` in line 19 to `3`, save, and press **Ctrl+Shift+F5** (*Restart*). VS Code builds the program again and starts the new one. After **F5** and **F6**, `total` is 14.
+8. Press **Shift+F5** to end the session.
+
+## Building for debugging
+
+The debugger needs the `.hex` and, for lines and variables, the debug information of the same build.
+
+| Compiler | Command | File to debug |
+|---|---|---|
+| XC8 | `xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 main.c -o main.elf` | `main.elf` |
+| cpic | `cpic main.c --device 18F27Q10 -O0` | `main.hex` |
+| XC-DSC | the two commands of section 10, *Building a program* | `main.elf` |
+| basil | `basil -g -O0 --keep-vars main.bas` | `main.hex` |
+| A BASIC compiler that writes COFF | its own build, with the COFF file switched on | `main.hex` |
+
+* `-O0` keeps every line and routine as you wrote it. An optimised build also runs, but lines are merged, so stepping jumps about, and some variables are gone.
+* `--keep-vars` makes basil keep variables that nothing reads.
+* Keep the `.hex` and the `.elf` together. An `.elf` finds its `.hex` beside it or in a `dist/` folder there; a `.hex` finds its `.elf` (or `.cof`) beside it or one folder up.
+* Do not move the source after the build. The debug information holds its path, and a breakpoint in a copy somewhere else is not found.
+
+basil's programs for the dsPIC33 have no line information yet. They run, but only with registers and single instructions.
+
+For another compiler, change `command` and `args` in `tasks.json`. With cpic they are `"cpic"` and `["main.c", "--device", "18F27Q10", "-O0"]`, with basil `"basil"` and `["-g", "-O0", "--keep-vars", "main.bas"]`, and `program` in `launch.json` is `main.hex`. The errors of both have the form `file:line:column: error[code]: text`, which this `regexp` finds:
+
+```json
+"regexp": "^(.+?):(\\d+):(\\d+): (error|warning)\\[[^\\]]+\\]: (.*)$"
+```
+
+For a BASIC program there is a shorter way when the *PIC BASIC* extension is installed: **PIC BASIC: Debug in Simulator (basil-sim)** in the command palette (**Ctrl+Shift+P**) builds the open program and starts the session without `tasks.json` or `launch.json`. It uses `<program>.stim.toml` as the stimulus file when there is one.
+
 ## launch.json
 
 Each entry of `configurations` is one way to start; the list at the top of the *Run and Debug* view picks one. `type` is always `basil-sim` and `request` always `launch`.
@@ -1362,7 +1404,7 @@ Each entry of `configurations` is one way to start; the list at the top of the *
 | Option | Needed | Meaning |
 |---|---|---|
 | `program` | Yes | The `.hex`, `.elf` or `.cof` file |
-| `device` | Only for a program that does not name its part | The part, written as its file in `devices/` is: `18F27Q10`, `16F17146`, `DSPIC33CK64MC105`. An `.elf` from basil, XC8, cpic or XC-DSC names it. When both are given, `device` counts |
+| `device` | Only for a program that does not name its part | The part: `18F27Q10`, `16F17146`, `DSPIC33CK64MC105`. An `.elf` from basil, XC8, cpic or XC-DSC names it. When both are given, `device` counts |
 | `stimulus` | No | A stimulus file (section 7): what the outside world does to the pins, the receivers and the ADC |
 | `stopOnEntry` | No | `true` (default) stops at the reset vector. `false` runs to the first breakpoint |
 | `preLaunchTask` | No | The `label` of a task in `tasks.json` to run first. This is VS Code's own option |
@@ -1370,7 +1412,7 @@ Each entry of `configurations` is one way to start; the list at the top of the *
 | `asm` | No | An assembly listing with more symbols. By default the `.S` file beside the `.hex` is read when there is one |
 | `devices` | No | Another folder of device descriptions |
 
-A C program that runs straight to its breakpoints:
+A program that runs straight to its breakpoints:
 
 ```json
 { "type": "basil-sim", "request": "launch", "name": "Debug main.c",
@@ -1382,7 +1424,7 @@ A program with something on its pins and serial port:
 
 ```json
 { "type": "basil-sim", "request": "launch", "name": "Debug with inputs",
-  "program": "${workspaceFolder}/main.hex",
+  "program": "${workspaceFolder}/main.elf",
   "stimulus": "${workspaceFolder}/main.stim.toml" }
 ```
 
@@ -1404,27 +1446,27 @@ These are VS Code's usual keys on Linux and Windows.
 | **F10** | Step Over | To the next line; a called routine runs through |
 | **F11** | Step Into | To the next line, also inside a called routine |
 | **Shift+F11** | Step Out | Until the current routine has returned |
-| **Ctrl+Shift+F5** | Restart | Resets the part and stops at the reset vector. Stimulus and hit counts start again |
+| **Ctrl+Shift+F5** | Restart | Ends the session, builds the program when there is a `preLaunchTask`, and starts it again with the breakpoints you have |
 | **Shift+F5** | Stop | Ends the session |
 | **F9** | Toggle Breakpoint | On the line of the cursor |
 
-* **After a change, stop and start again.** *Restart* resets the program that is loaded; it does not read the new `.hex`, even when the build task has run. Press **Shift+F5** and then **F5**.
-* A program stops by itself at its end (`Halt`, basil's `__halt`) and in a `Sleep` that nothing can wake it from. The session stays open. A C program, or a main loop that never ends, runs until a breakpoint or **F6**.
+* **After a change, press Restart.** Without a `preLaunchTask`, build the program first. The new program is read from the disk, and the stimulus and the hit counts start from the beginning.
+* A C program, or a main loop that never ends, runs until a breakpoint or **F6**. A program stops by itself in a `Sleep` that nothing can wake it from, and a BASIC program at its end (`Halt`). The session stays open.
 * The first **F10** after the start of a C program runs the start-up code and stops in `main`, or at a breakpoint on the way.
 * A program without line information steps by instruction.
 * The program runs as fast as the computer allows, not in real time. Enter `cycles` in Watch to see the time in instruction cycles.
 
-The **Call Stack** view lists the routines that are active. Click one to see its line and its locals. The main program of a BASIC program and start-up code appear as an address (`0x16`).
+The **Call Stack** view lists the routines that are active. Click one to see its line and its locals. Start-up code and the main program of a BASIC program appear as an address (`0x16`).
 
 ## Breakpoints
 
-Click into the margin, or press **F9**, on a line that has code. A line without code (a comment, a `Dim`) leaves a grey dot, and hovering over it shows why.
+Click into the margin, or press **F9**, on a line that has code. A line without code (a comment, a declaration) leaves a grey dot, and hovering over it shows why.
 
 A breakpoint can do more than stop. Right-click it and choose **Edit Breakpoint…**, or right-click the margin and choose **Add Conditional Breakpoint…** or **Add Logpoint…**:
 
 | Kind | Example | Effect |
 |---|---|---|
-| Expression | `count = 3` or `count == 3` | Stops only when it is true |
+| Expression | `count == 3` | Stops only when it is true |
 | Hit Count | `5` or `>=5` | Stops the fifth time and every later one |
 | | `==5`, `<=5`, `>5`, `<5` | Only the fifth time, the first five, and so on |
 | | `%5` | Every fifth time |
@@ -1434,14 +1476,19 @@ A breakpoint can do more than stop. Right-click it and choose **Edit Breakpoint�
 * In a log message each expression in braces is replaced by its value; `{PORTB,x}` gives hex. Write `{{` and `}}` for the braces themselves.
 * A mistake, such as a name that does not exist, leaves the breakpoint grey; hover over it to read the reason. A condition that cannot be computed when it is reached (a division by zero, an index past the end) stops the program and says why.
 
-**Stopping when a variable changes.** Right-click a variable, a member, an array element or a register in the *Variables* view and choose **Break on Value Change**. The program stops after the instruction that changes it, whether the program or a peripheral did it. A `Bit` variable or a register field watches only its own bits. A local can be watched only while its routine is active, and on a PIC16 a variable that crosses a memory bank cannot be.
+**Stopping when a variable changes.** Right-click a variable, a member, an array element or a register in the *Variables* view and choose **Break on Value Change**. The program stops after the instruction that changes it, whether the program or a peripheral did it. A `Bit` variable or a register field watches only its own bits. A local can be watched only while its routine is active, and on a PIC16 a variable that crosses a memory bank cannot be. A breakpoint on a global or a register stays for the next session, as one in the source does, and finds the variable again after another build. One on a local is gone when the session ends, and a condition that uses a local has to be entered again after a Restart: no routine is active at the reset vector, and the breakpoint turns grey.
 
 ## Variables, Watch and the Debug Console
 
 * **Variables** has *Locals* (of the routine chosen in the call stack), *Globals* and *Registers*. Structures, unions and arrays open into their parts.
 * **Changing a value:** double-click it, or right-click and choose **Set Value**. Numbers may be decimal or `0x` hex; `true`, `false`, `'c'` and the names of an enumeration work where they fit. A value that does not fit is refused. A whole array, string or structure, a bit-field of a structure, and a constant in program memory cannot be set.
 * **Hovering** over a name in the source shows its value while the program is stopped.
-* **Watch** and the **Debug Console** take any expression (below). They only read: `count = 7` in the console compares and answers `false`. It does not change `count`.
+* **Watch** and the **Debug Console** take any expression (below). They only read. To change a variable use **Set Value**; `=` compares, as in BASIC, so `count = 7` in the console answers `false` and leaves `count` as it is.
+
+**Notes from the simulator** also appear in the *Debug Console*. Each is printed once in a session:
+
+* `note: …` when the program uses something that is not modelled, or uses a peripheral in a way that does not work on the part, and when the `.elf` was built for another part. It comes as soon as it happens.
+* `note: unmodelled SFRs touched: …` when the program stops: the registers without a model that it has used so far. When a peripheral does not do what you expect, look here first.
 
 ## Registers
 
@@ -1459,7 +1506,7 @@ The *Registers* list has every special function register of the part, grouped by
 
 ## Expressions
 
-Conditions, log messages, Watch, hovering and the Debug Console all understand the same expressions, in the style of C or of BASIC:
+Conditions, log messages, Watch, hovering and the Debug Console all understand the same expressions, in the style of C. The words of BASIC work too:
 
 | Part | Examples |
 |---|---|
@@ -1472,7 +1519,7 @@ Conditions, log messages, Watch, hovering and the Debug Console all understand t
 | Words of BASIC | `And`, `Or`, `Not`, `Xor`, `Mod`; `=` and `<>` compare |
 
 * Integers are computed exactly, without the wrap-around of the program's own types. A 4-byte `float` is compared in its own precision, so `f == 0.1` holds after `f = 0.1`.
-* `Not` turns a comparison or a single bit (`Not PORTB.3`) into its opposite and inverts every bit of a larger number. For a byte that is 0 or 1 write `ready = 0`.
+* `Not` turns a comparison or a single bit (`Not PORTB.3`) into its opposite and inverts every bit of a larger number. For a byte that is 0 or 1 write `!ready`.
 * A pointer is its address; `*p` is not supported. Nothing is assigned and no routine is called.
 * When a routine declares a name in several blocks, the block of the current line decides. XC8 does not record where a block ends, so for a name declared again inside its own block the debugger says that it cannot tell.
 
@@ -1494,17 +1541,11 @@ at = "30ms"
 bytes = "Hi"
 ```
 
-The file is read when the session starts and runs from its beginning at every Restart. In between you can also set things by hand with **Set Value** in the *Registers* list, for example an interrupt flag, to see how the program reacts.
+The file is read when the session starts and starts from the beginning at every Restart. In between you can also set things by hand with **Set Value** in the *Registers* list, for example an interrupt flag, to see how the program reacts.
 
 ## What VS Code does not show
 
 * **What the program sends** (UART, SPI, I2C), the LEDs and the OLED. Use `pic-sim` or the report of `basil-sim`, or put a log message on the line that sends.
-* **The simulator's notes**: warnings that the program uses something that is not modelled, or uses a peripheral in a way that does not work on the part. When a peripheral does not do what you expect, run the same program once with `basil-sim`, which prints them:
-
-  ```
-  basil-sim main.hex --stim main.stim.toml --max-cycles 1000000
-  ```
-
 * **A disassembly and a memory view.** `pic-sim` has both.
 
 ## When something does not work
@@ -1513,20 +1554,22 @@ The file is read when the session starts and runs from its beginning at every Re
 |---|---|
 | `Configured debug type 'basil-sim' is not supported` | The extension is not installed or is disabled |
 | `Debug adapter executable '…' does not exist` | `basilSim.adapterPath` is wrong. Give the full path of `basil-sim-dap`, without `~` |
-| Clicking into the margin of a `.bas` file does nothing | Install the *PIC BASIC* extension or tick *Allow Breakpoints Everywhere* (*Setting it up*, step 4) |
+| Clicking into the margin does nothing | The file belongs to a language that no extension has enabled for breakpoints. For `.c`, `.h` and `.bas` this extension does it (0.1.3 and later); for others tick *Allow Breakpoints Everywhere* in the settings |
 | `device is required without a device-tagged ELF` | A `.hex` alone does not name its part. Add `device`, or build with debug information |
-| `No such file or directory (os error 2)` with no file name | The part in `device` is misspelled (it is written in capitals, `18F27Q10`), the `devices` folder is wrong, or the `stimulus` file is not there |
-| `…: No such file or directory` with a file name | The program is not there. Build it, and check `program` |
+| `unknown device …: there is no ….toml in …` | The part in `device` is misspelled, or it is not one of section 4 |
+| `the device descriptions are not there: no folder …` | `devices/` is not beside `basil-sim-dap`, or `devices` in `launch.json` is wrong |
+| `….hex: No such file or directory` | The program is not there. Build it, and check `program` |
+| `stimulus file …: No such file or directory` | Check `stimulus` in `launch.json` |
 | `no .hex beside …` | Only the `.elf` was found. Build again, or copy the `.hex` beside it |
-| `unknown section [...]`, `unknown key …` | A mistake in the stimulus file (section 7) |
+| `stimulus file …: unknown section [...]`, `… unknown key …` | A mistake in the stimulus file (section 7) |
 | `Could not find the task '…'` | `preLaunchTask` and the `label` in `tasks.json` differ |
 | A breakpoint is grey: `no code for this source line; build with -g` | The line has no code, the build had no `-g`, or the source is not where it was built. Build again in this folder |
 | A breakpoint is grey: `unknown name …` | The condition or log message uses a name that the program does not have here |
-| A change in the source has no effect | *Restart* keeps the old program. Stop with **Shift+F5** and start with **F5** |
+| A change in the source has no effect | The program was not built again. Add a `preLaunchTask`, or build it yourself before you press Restart |
 | Nothing is marked after **F5** | The program is at the reset vector (`stopOnEntry`). Press **F5** again, or **F10** |
 | The program never stops | No breakpoint was reached. Press **F6** to see where it is; often it waits for an input that needs a stimulus file |
-| A variable is missing or has a strange value | The compiler optimised it away or shares its memory with another routine's. Build with `-O0` (and `--keep-vars` for basil) |
-| A peripheral does nothing | It may not be modelled for this part (section 9). Run the program with `basil-sim` and read the notes |
+| A variable is missing or has a strange value | The compiler optimised it away or shares its memory with another routine's. Build with `-O0` (and with `--keep-vars` for basil) |
+| A peripheral does nothing | It may not be modelled for this part (section 9). Read the notes in the *Debug Console* |
 
 The requests that the adapter answers, for use with another editor, are listed in `docs/DAP.md`.
 
@@ -1541,7 +1584,7 @@ The requests that the adapter answers, for use with another editor, are listed i
 | `symbol NAME not found (no prog.S)` | The symbol given with `--until` or `--bp` is in neither the listing nor the ELF. Build with `-g` (for C also `-O0`, so the routine is not inlined away), or check the spelling. A C routine is named as in the source (`add`), without XC8's leading underscore |
 | `basil-sim` runs for a long time and exits with status 1 | The program never reaches `__halt` (a main loop). Add `--max-cycles` for the time you want to simulate |
 | `unknown option`, `needs a value` | Check the option spelling; `--dump`, `--bp` and `--until` take a value |
-| `no .elf beside the hex: no source view or variables` | Build with `basil -g` and keep the `.elf` beside the `.hex` (or one folder up from a `dist/` hex) |
+| `no .elf beside the hex: no source view or variables` | Build with debug information (section 3) and keep the `.elf` beside the `.hex` (or one folder up from a `dist/` hex) |
 | `ELF has no source lines` | The ELF came from a build without `-g`, or from a part for which the compiler emits no line information. Disassembly view, SFRs and Watch still work |
 | `<part>: …` error when loading a stimulus | A section or key the part cannot honour, or a pin the part lacks (section 7). Read the message; it names the section |
 | The LED never lights | The pin is an input (TRIS set), is on the wrong port, or `active` is wrong. In the program, set `TRISx` and check `ANSELx` |
@@ -1564,7 +1607,7 @@ The requests that the adapter answers, for use with another editor, are listed i
 |---|---|---|
 | Toolbar | Run / Pause | Start, stop a run or step |
 | Toolbar | Step / Step over | One instruction / run over a call |
-| Toolbar | Line / Line over / Out | Source-line stepping (needs `basil -g`) |
+| Toolbar | Line / Line over / Out | Source-line stepping (needs the `.elf`) |
 | Toolbar | Reset | Restart the part, replay the stimulus, keep the wiring |
 | Toolbar | Load | (Re)load the program and stimulus; clears breakpoints |
 | Toolbar | Stim… / x | Choose a stimulus file (opens in its folder, the program's, or `tests/sim`) / clear it |
@@ -1610,38 +1653,144 @@ The requests that the adapter answers, for use with another editor, are listed i
 
 # 14. Appendix B: example session
 
-The repository's `crates/picsim/tests/data/zed_g.hex` is a clock/calendar program for an external I2C real-time clock chip, built with `basil -g`. Running it on a simulated PIC18F27Q10 with nothing attached to the I2C bus:
+`clock.c` asks a clock chip at I2C address 6F for its seconds and prints them on the serial port:
+
+```c
+/* Reads the seconds from a clock chip at I2C address 6F and prints them. */
+#include <xc.h>
+#include <stdint.h>
+
+#pragma config FEXTOSC = OFF, RSTOSC = HFINTOSC_64MHZ, WDTE = OFF
+
+uint8_t seconds;
+
+static void send(char c)
+{
+    while (!PIR3bits.TX1IF)
+        ;
+    TX1REG = c;
+}
+
+static void print(const char *s)
+{
+    while (*s)
+        send(*s++);
+}
+
+/* Waits until the I2C module has finished a step. */
+static void finish(void)
+{
+    while (!PIR3bits.SSP1IF)
+        ;
+    PIR3bits.SSP1IF = 0;
+}
+
+/* Sends a byte; 1 when the chip acknowledged it. */
+static uint8_t i2c_write(uint8_t b)
+{
+    SSP1BUF = b;
+    finish();
+    return !SSP1CON2bits.ACKSTAT;
+}
+
+static uint8_t read_seconds(void)
+{
+    uint8_t ok;
+
+    SSP1CON2bits.SEN = 1;               /* Start */
+    finish();
+    ok = i2c_write(0x6F << 1) && i2c_write(0);
+    if (ok) {
+        SSP1CON2bits.RSEN = 1;          /* repeated Start, then read one byte */
+        finish();
+        i2c_write(0x6F << 1 | 1);
+        SSP1CON2bits.RCEN = 1;
+        finish();
+        seconds = SSP1BUF;
+        SSP1CON2bits.ACKDT = 1;         /* no more bytes */
+        SSP1CON2bits.ACKEN = 1;
+        finish();
+    }
+    SSP1CON2bits.PEN = 1;               /* Stop */
+    finish();
+    return ok;
+}
+
+static void done(void)
+{
+}
+
+void main(void)
+{
+    ANSELC = 0;
+    TRISCbits.TRISC6 = 0;
+    RC6PPS = 0x09;                      /* TX1 on RC6 */
+    SP1BRGL = 34;                       /* 64 MHz / (16 * 35) = 114286 baud */
+    TX1STAbits.BRGH = 1;
+    TX1STAbits.TXEN = 1;
+    RC1STAbits.SPEN = 1;
+    RC3PPS = 0x0F;                      /* SCL1 on RC3 */
+    RC4PPS = 0x10;                      /* SDA1 on RC4 */
+    SSP1ADD = 159;                      /* 64 MHz / (4 * 160) = 100 kHz */
+    SSP1CON1 = 0x28;                    /* I2C host, on */
+
+    print("Clock\r\n");
+    if (read_seconds()) {
+        send('0' + (seconds >> 4 & 7));
+        send('0' + (seconds & 15));
+        print(" seconds\r\n");
+    } else
+        print("no answer\r\n");
+    while (!TX1STAbits.TRMT)
+        ;
+    done();
+    while (1)
+        ;
+}
+```
+
+Build it and run it on a simulated PIC18F27Q10 with nothing attached to the I2C bus:
 
 ```
-$ basil-sim crates/picsim/tests/data/zed_g.hex --device 18F27Q10 --max-cycles 5000000
-stop: Cycles  cycles: 5000001  instructions: 3334050
-tx1: \r\nMCP7940N clock/calendar\r\nRTCC not answering, status 3\r\n
-i2c1: S 6FW! P S 6FW! P S 6FW! P S 6FW! P
-note: unmodelled SFRs touched: RX1PPS SSP1CLKPPS SSP1DATPPS
+$ xc8-cc -mcpu=18F27Q10 -mdfp=<pack>/xc8 -gdwarf-3 -O0 clock.c -o clock.elf
+$ basil-sim clock.elf --until done --dump seconds
+stop: Halt  cycles: 25270  instructions: 16623
+seconds = 0  (00)
+tx1: Clock\r\nno answer\r\n
+i2c1: S 6FW! P
+pins: RC6=1@92 RC6=0@252 RC6=1@812 …
 ```
 
 Reading it:
 
-* The program did not halt in the 5 000 000 cycles allowed (`stop: Cycles`), which is 0.31 s at 64 MHz, and `basil-sim` would exit with status 1.
-* It printed its banner on the serial port and then reported that the real-time clock chip did not answer (`tx1`).
-* The `i2c1` line shows why: four times the host started a transfer to address 6F for writing and the byte was not acknowledged (`!`), followed by a stop. No device listens at that address.
-* Three SFRs are listed as unmodelled for this part; they belong to peripherals whose models do not cover those registers.
+* The program reached `done` after 25 270 cycles (`stop: Halt`), which is 1.6 ms at 64 MHz, and `basil-sim` exits with status 0.
+* It printed `Clock` on the serial port and then that there was no answer (`tx1`).
+* The `i2c1` line shows why: the host started a transfer to address 6F for writing and the byte was not acknowledged (`!`), followed by a stop. No device listens at that address.
+* The `pins` line lists the changes of RC6, where the serial output is routed.
 
-To make the chip answer, give the I2C bus a client in a stimulus file:
+To make the chip answer, give the I2C bus a client in a stimulus file. Its register 0 holds the seconds 42 in BCD:
 
 ```toml
-# rtcc.stim.toml
+# clock.stim.toml
 [[i2c]]
 address = 0x6F
-data = [0x00, 0x00, 0x00]
+data = [0x42]
 ```
 
-and run again with `--stim rtcc.stim.toml`. The `!` marks disappear from the `i2c1` line and the program carries on to set the clock.
+```
+$ basil-sim clock.elf --until done --dump seconds --stim clock.stim.toml
+stop: Halt  cycles: 30484  instructions: 20091
+seconds = 66  (42)
+tx1: Clock\r\n42 seconds\r\n
+i2c1: S 6FW 00 Sr 6FR 42! P
+```
+
+The address and the register number are acknowledged now. After the repeated start (`Sr`) the program reads 42 and answers with NACK (`42!`), because it wants no more bytes.
 
 To look at the same program in the window:
 
 ```
-pic-sim crates/picsim/tests/data/zed_g.hex
+pic-sim clock.elf
 ```
 
-The device is taken from the ELF, the Source pane opens at the program's `.bas` file, and the Variables tab shows its globals. Click the line that sends the banner, press **Run**, and the program stops there; press **Line over** to step to the next line and watch the orange variables change.
+The device is taken from the ELF, the Source pane shows `clock.c`, and the Variables tab shows its globals. Choose `clock.stim.toml` with **Stim…**, press **Load**, click the line `if (read_seconds()) {` and press **Run**. The program stops there; press **Line over** to step to the next line and watch `seconds` change.

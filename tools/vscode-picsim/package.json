@@ -1,8 +1,8 @@
 {
   "name": "basil-picsim-debug",
   "displayName": "Basil PIC Simulator Debugger",
-  "description": "Debug BASIC and C firmware with basil-sim-dap",
-  "version": "0.1.2",
+  "description": "Debug C and BASIC firmware with basil-sim-dap",
+  "version": "0.1.3",
   "publisher": "basil-local",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Debuggers"],
@@ -20,10 +20,11 @@
         }
       }
     },
+    "breakpoints": [{ "language": "c" }, { "language": "cpp" }, { "language": "vb" }, { "language": "picbasic" }],
     "debuggers": [{
       "type": "basil-sim",
       "label": "Basil PIC Simulator",
-      "languages": ["basic", "c"],
+      "languages": ["c", "vb", "picbasic"],
       "configurationAttributes": {
         "launch": {
           "required": ["program"],

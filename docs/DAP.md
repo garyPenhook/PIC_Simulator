@@ -23,12 +23,20 @@ other editors and for work on the adapter.
 | `devices` | Folder of device descriptions |
 | `cwd` | Folder for relative paths |
 
+A launch that cannot work says which part, folder or file is wrong.
+
 Continue runs to a breakpoint, `__halt`, or a Sleep with no wake source. At `__halt` the session stays stopped so that variables can
-be inspected and the program restarted. Restart resets the loaded program and does not read its files again. A firmware `Terminate`
+be inspected. A firmware `Terminate`
 loop remains a running loop if the compiler emits it separately from `__halt`; Pause stops it. Run control yields every 256
 instructions so that Pause and Disconnect remain responsive even for endless firmware loops.
 
-The adapter sends no output of the firmware (UART, SPI, I2C) and none of the simulator's notes. `basil-sim` prints both.
+The adapter does not support the `restart` request: the editor restarts a program by ending the session and launching again. That reads
+every file anew, so a program built meanwhile is the one that runs. After `terminate` the adapter sends `terminated` and goes on
+answering until `disconnect`.
+
+The simulator's notes, which `basil-sim` prints at the end, are `output` events of category `console`, each sent once in a session: a
+note as soon as the program causes it, and the registers without a model that the program used before each `stopped` event. The adapter
+sends no output of the firmware (UART, SPI, I2C); `basil-sim` prints that.
 
 ## Supported requests
 
@@ -36,7 +44,7 @@ The adapter sends no output of the firmware (UART, SPI, I2C) and none of the sim
 * Source breakpoints (exact executable lines; replacement per source file),
   instruction breakpoints (replacement as a set), loadedSources. Both take a
   condition, a hit count and a log message, as the manual describes them.
-* Continue, pause, stepIn, next, stepOut, restart; instruction granularity for
+* Continue, pause, stepIn, next, stepOut; instruction granularity for
   stepIn and next. With no source table these two fall back to instruction stepping.
 * Stack traces and scopes for live hardware-stack frames; globals, locals and
   parameters use the simulator's typed DWARF formatting and software-frame bases.
@@ -56,9 +64,10 @@ The adapter sends no output of the firmware (UART, SPI, I2C) and none of the sim
   instruction that changes the variable, whoever changes it (the CPU or a peripheral). A member or an element can be
   watched too. A `Bit` variable or a bit-field inside one byte watches only its own bits, so another bit of the byte
   changing does not stop. A condition and a hit count work as for a line; the locals in a condition are those of the call you
-  set it in, at the addresses they have then. The watch is on the address the variable has now, so it is
-  not offered for a variable that has no live frame or that crosses a PIC16 memory bank. The adapter owns the watch set:
-  each setDataBreakpoints replaces it.
+  set it in, at the addresses they have then. The `dataId` of a global or a register is its name (`=pt.x`) and may be kept for
+  another session (`canPersist`), also after another build; that of a local is the address it has now. A watch is not offered for
+  a variable that has no live frame or that crosses a PIC16 memory bank. The adapter owns the watch set: each setDataBreakpoints
+  replaces it.
 
 Addresses use native PC units: bytes on PIC18, words on PIC16. Lines and columns
 are one-based and source paths are native filesystem paths. Optimized code can
@@ -73,11 +82,12 @@ unverified. The core still supports the GUI's editing/watchpoint/VCD features.
 `cargo test -p picsim-cli --bin basil-sim-dap` checks framing and malformed input.
 `python3 tests/dap/run.py` compiles real `-g -O0` firmware and exercises complete
 PIC18 and PIC16 sessions, including breakpoints, stack frames, variables,
-step into/out, halt inspection, restart, pausing endless firmware, conditions, hit
-counts, log messages, arrays and registers. It needs
+step into/out, halt inspection, a rebuilt program, the notes, wrong launch settings,
+pausing endless firmware, conditions, hit counts, log messages, arrays and registers. It needs
 the sibling compiler's release binary; `--basil` and `--adapter` override paths.
 
 `tests/vscode/smoke.js` also exercises the launcher in the actual VS Code
 extension host on both cores. See `tests/vscode/README.md` for the isolated
 editor invocation. This covers extension activation and editor-managed launch,
-breakpoints, stack/variables, registers, stepping, restart, a condition, a log message and disconnect.
+breakpoints set as a click sets them, stack/variables, registers, stepping, Restart after a build, a condition, a log message and
+how fast Stop is.
