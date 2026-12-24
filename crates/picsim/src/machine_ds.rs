@@ -113,6 +113,11 @@ impl MachineDs {
         }
     }
 
+    /// Where the program ends: `__halt`. The dsPIC compilers always write a jump to itself there.
+    pub fn halt(&self) -> Option<u32> {
+        self.syms.get("__halt").copied()
+    }
+
     pub fn load_elf(&mut self, path: &std::path::Path) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.load_debug(DebugInfo::from_elf(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
@@ -206,7 +211,7 @@ impl MachineDs {
         if self.strict && !self.cpu.unmodelled.is_empty() {
             return Some(Some(Stop::Unmodelled));
         }
-        let halt = self.syms.get("__halt").copied();
+        let halt = self.halt();
         for _ in 0..budget {
             let before = self.cpu.call_depth;
             let (was_asleep, from) = (self.cpu.asleep(), self.cpu.pc);

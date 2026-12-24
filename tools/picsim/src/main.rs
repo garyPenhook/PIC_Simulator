@@ -189,6 +189,7 @@ fn run() -> Result<ExitCode, String> {
     }
     let until = default_until(until, until_given, m.syms.contains_key("__halt"));
     let stop_at = match &until {
+        _ if !until_given => m.halt(),
         Some(s) => Some(sym(&m.syms, &m.debug, s)?.ok_or(format!("symbol {s} not found (no {})", asm.display()))?),
         None => None,
     };
@@ -373,6 +374,7 @@ fn run16(
     }
     let until = default_until(until, until_given, m.syms.contains_key("__halt"));
     let stop_at = match &until {
+        _ if !until_given => m.halt(),
         Some(s) => Some(sym(&m.syms, &m.debug, s)?.ok_or(format!("symbol {s} not found (no {})", asm.display()))?),
         None => None,
     };
@@ -489,6 +491,7 @@ fn run_ds(
     }
     let until = default_until(until, until_given, m.syms.contains_key("__halt"));
     let stop_at = match &until {
+        _ if !until_given => m.halt(),
         Some(s) => Some(sym(&m.syms, &m.debug, s)?.ok_or(format!("symbol {s} not found (no {})", asm.display()))?),
         None => None,
     };

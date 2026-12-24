@@ -103,6 +103,14 @@ impl Machine16 {
         Ok(())
     }
 
+    /// Where the program ends: `__halt`, when the code there jumps to itself. When the program's body never ends the compiler
+    /// writes no such jump, and the label lies on the first instruction of the next routine.
+    pub fn halt(&self) -> Option<u32> {
+        let at = self.syms.get("__halt").copied()?;
+        let w = self.cpu.fetch(at);
+        ((w == 0x33FF || w == 0x2800 | (at & 0x7FF) as u16) && !self.debug.routine_after_main(at)).then_some(at)
+    }
+
     /// Takes the debug information of an ELF: routines (and `__halt`) and global variables become symbols too,
     /// without replacing any that the assembly listing already gave.
     pub fn load_debug(&mut self, mut d: DebugInfo) {
@@ -164,7 +172,7 @@ impl Machine16 {
         if self.strict && !self.cpu.unmodelled.is_empty() {
             return Some(Some(Stop::Unmodelled));
         }
-        let halt = self.syms.get("__halt").copied();
+        let halt = self.halt();
         for _ in 0..budget {
             let before = self.cpu.depth();
             let (was_asleep, from) = (self.cpu.asleep(), self.cpu.pc);
@@ -180,7 +188,7 @@ impl Machine16 {
                 return Some(Some(Stop::Sleep)); // nothing can wake the part: the step would never finish
             }
             let pc = self.cpu.pc;
-            // Arriving at `__halt` by a CALL is a call into the routine that starts there, not the end of the program.
+            // arriving there by a CALL is a call, not the end of the program
             if Some(pc) == halt && self.cpu.depth() <= before {
                 return Some(Some(Stop::Halt));
             }

@@ -334,6 +334,12 @@ impl DebugInfo {
         self.funcs.iter().any(|f| f.low == addr && f.high > f.low)
     }
 
+    /// True when a routine other than `main` starts at `addr`. An endless loop there is that routine's; in an empty `main` it is the
+    /// end of the program.
+    pub fn routine_after_main(&self, addr: u32) -> bool {
+        self.funcs.iter().any(|f| f.low == addr && f.high > f.low && f.name != "main")
+    }
+
     /// Program memory as one byte per address, which is how `Var::show_with` reads constants and what pointers into it point at:
     /// the bytes themselves on a PIC18; on a PIC16 the low byte of each 14-bit word, which is where XC8 keeps one byte of constant data.
     pub fn rom_image<'a>(&self, prog: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {

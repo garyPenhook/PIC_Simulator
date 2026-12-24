@@ -251,8 +251,9 @@ impl Target {
     fn sleep_dead(&self) -> bool {
         target!(self, m, m.cpu.sleep_dead())
     }
-    fn halt(&self) -> Option<u32> {
-        target!(self, m, m.syms.get("__halt").copied())
+    /// True when the program ends at `pc`. Asked after every instruction: the address first, it is nearly always another.
+    fn ends_at(&self, pc: u32) -> bool {
+        target!(self, m, m.syms.get("__halt") == Some(&pc) && m.halt().is_some())
     }
     fn depth(&self) -> u8 {
         match self {
@@ -270,8 +271,8 @@ impl Target {
     fn line(&mut self, s: &LineStep, points: &mut Points) -> Option<Option<Stop>> {
         target!(self, m, m.line_step_if(s, 256, &mut |m, stop| points.stops(m, stop)))
     }
-    /// One instruction, then whatever stops a run where that leads: a watched change, a Sleep nothing ends, `__halt`
-    /// (reached by a call it is a routine that starts there, not the end), a breakpoint.
+    /// One instruction, then whatever stops a run where that leads: a watched change, a Sleep nothing ends, the
+    /// end of the program, a breakpoint.
     fn step_to(&mut self, points: &mut Points) -> Option<Stop> {
         let (before, was_asleep, from) = (self.depth(), self.asleep(), self.pc());
         if let Some(s) = self.step()
@@ -283,7 +284,7 @@ impl Target {
             return Some(Stop::Sleep);
         }
         let pc = self.pc();
-        if Some(pc) == self.halt() && self.depth() <= before {
+        if self.depth() <= before && self.ends_at(pc) {
             return Some(Stop::Halt);
         }
         // asleep, and in the step that only wakes the part, the PC stays where it is: the breakpoint there was looked at when
@@ -1139,7 +1140,7 @@ impl Adapter {
             }),
             Running::Continue { start } => {
                 let start = start.take();
-                if start.is_some() && Some(t.pc()) == t.halt() {
+                if start.is_some() && t.ends_at(t.pc()) {
                     Some(Some(Stop::Halt))
                 } else if start == Some(true) && t.breakpoint_stops(points) {
                     Some(Some(Stop::Breakpoint(t.pc())))
@@ -1411,6 +1412,26 @@ mod tests {
         assert_eq!(show(&mut a, "pt.x"), "9 (0x09)");
     }
 
+    /// main never ends, so `__halt` lies on count(), whose loop goes back to its first instruction.
+    #[test]
+    fn a_program_goes_on_in_the_routine_that_lies_at_halt() {
+        for (program, part) in [("halt_loop_q10.elf", "18F27Q10"), ("halt_loop_p16.elf", "16F17146")] {
+            let mut a = session(program, part);
+            set(&mut a, json!([{"line":9}]));
+            for i in 1..5 {
+                assert_eq!((go(&mut a, "continue").0, line(&mut a)), ("breakpoint", 9), "{program}, {i}");
+            }
+            set(&mut a, json!([]));
+            for i in 0..30 {
+                assert_eq!(go(&mut a, ["stepIn", "next"][i % 2]).0, "step", "{program}, {i}");
+            }
+            set(&mut a, json!([{"line":7}]));
+            go(&mut a, "continue");
+            // from the first instruction of count() itself
+            set(&mut a, json!([{"line":9}]));
+            assert_eq!((go(&mut a, "continue").0, line(&mut a)), ("breakpoint", 9), "{program}");
+        }
+    }
     #[test]
     fn a_step_ends_on_its_line_whatever_the_breakpoint_there_says() {
         for (name, part) in TYPES {
@@ -1618,17 +1639,16 @@ mod tests {
     #[test]
     fn an_expression_reads_the_program_s_variables_as_the_program_does() {
         for (name, part) in EXPRS {
-            let mut a = session(name, part);
             // each of these is true in the program when it reaches done()
             let holds = ["st == ERR", "st < 0 && st != BAD", "f == 0.1", "f * 2 == 0.2", "f < 0.11 && f > 0.09", "fl.a == 1 && fl.b == 3 && fl.byte == 7", "m[1][2] == 12 && m[2][3] == 23", "cycles == 10", "Not (fl.a = 0)", "(Not fl.a) == 0"];
             for e in holds {
-                a = session(name, part);
+                let mut a = session(name, part);
                 let r = set(&mut a, json!([{"line":17, "condition":e}]));
                 assert_eq!(r[0]["verified"], true, "{part} {e}: {r}");
                 assert_eq!(go(&mut a, "continue").0, "breakpoint", "{part}: {e}");
                 assert_eq!(show(&mut a, "st"), "ERR (-1)", "{part}");
             }
-            a = session(name, part);
+            let mut a = session(name, part);
             set(&mut a, json!([{"line":17, "logMessage":"{f} {cycles} {fl.a} {Not fl.a} {st}"}, {"line":17}]));
             assert_eq!(go(&mut a, "continue").2, ["0.1 10 1 0 ERR (-1)\n"], "{part}");
             // plain char is unsigned with XC8 and signed with XC-DSC

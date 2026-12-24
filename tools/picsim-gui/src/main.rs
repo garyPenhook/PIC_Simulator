@@ -558,7 +558,7 @@ impl App {
 
     fn advance(&mut self, cycles: u64) {
         if let Some(m) = &mut self.mds {
-            let halt = m.syms.get("__halt").copied();
+            let halt = m.halt();
             match m.run(halt, cycles) {
                 Stop::Cycles => {}
                 s => {
@@ -568,7 +568,7 @@ impl App {
             }
         }
         if let Some(m) = &mut self.m16 {
-            let halt = m.syms.get("__halt").copied();
+            let halt = m.halt();
             match m.run(halt, cycles) {
                 Stop::Cycles => {}
                 s => {
@@ -578,7 +578,7 @@ impl App {
             }
         }
         if let Some(m) = &mut self.m {
-            let halt = m.syms.get("__halt").copied();
+            let halt = m.halt();
             let stop = m.run(halt, cycles);
             match stop {
                 Stop::Cycles => {}
